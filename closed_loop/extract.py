@@ -1,0 +1,242 @@
+"""Concept measurements from the CARLA API, for the smoke test.
+
+These are approximate geometric rules, good enough to exercise the pipeline.
+The real labels come from an instrumented PDM-Lite later. Everything here is
+measured against the scenario's dense route, not the local planner's queue, so
+the concepts don't depend on how the controller pops waypoints.
+
+Held fixed in the smoke test (need PDM-Lite's decision logic):
+lane_change_required, target_lane_free, bypass_required, and the
+junction_yield value of binding_constraint.
+
+Known simplifications:
+- every vehicle in the ego lane corridor is a lead_vehicle (parked or crossing
+  ones included); bicycles count as vru; static props as static_obstacle
+- a yellow light binds only if the ego can still stop comfortably before it
+- stop points are lane-centre waypoints: light stop waypoints, and the lane
+  waypoint at each stop sign's trigger volume
+"""
+
+import math
+
+import numpy as np
+
+import carla
+
+from closed_loop.geometry import RoutePath, resolve_binding, wrap180
+
+LOOKAHEAD_M = 60.0          # objects beyond this along the route are ignored
+STOP_LINE_RANGE_M = 40.0    # lights and stop signs beyond this are ignored
+JUNCTION_LOOKAHEAD_M = 30.0
+JUNCTION_EXIT_M = 10.0
+YELLOW_DECEL_MPS2 = 3.0     # a yellow binds only if stoppable at this decel
+VRU_ENTRY_HORIZON_S = 2.0
+STOPPED_MPS = 0.1           # ScenarioRunner's stop-sign speed threshold
+
+_LIGHT = {
+    carla.TrafficLightState.Red: "red",
+    carla.TrafficLightState.Yellow: "yellow",
+    carla.TrafficLightState.Green: "green",
+}
+
+
+def _xy(loc):
+    return np.array([loc.x, loc.y], dtype=float)
+
+
+class ConceptExtractor(object):
+
+    def __init__(self, world, cmap, hero, route_waypoints, dt):
+        """route_waypoints: the dense route as carla.Waypoint list."""
+        self._world = world
+        self._map = cmap
+        self._hero = hero
+        self._dt = dt
+        self._half_len = hero.bounding_box.extent.x
+        self.path = RoutePath(
+            [(w.transform.location.x, w.transform.location.y) for w in route_waypoints],
+            [w.transform.rotation.yaw for w in route_waypoints],
+            [w.is_junction for w in route_waypoints])
+
+        # Static scene elements, read once.
+        self._lights = []
+        for tl in world.get_actors().filter("*traffic_light*"):
+            pts = [(w.transform.location.x, w.transform.location.y)
+                   for w in tl.get_stop_waypoints()]
+            if pts:
+                self._lights.append((tl, np.array(pts, dtype=float)))
+        self._stops = []
+        for s in world.get_actors().filter("traffic.stop"):
+            loc = s.get_transform().transform(s.trigger_volume.location)
+            wp = cmap.get_waypoint(loc)
+            self._stops.append((s.id, _xy(wp.transform.location)))
+        self._served_stops = set()
+        self._since_junction_m = math.inf
+
+    # ------------------------------------------------------------------
+    def _rel(self, q, i0, i1, ego_along):
+        lat, signed, along, u = self.path.project(q, i0, i1)
+        return lat, signed, along - ego_along, u
+
+    def measure(self, lane_width=None):
+        hero = self._hero
+        tf = hero.get_transform()
+        ego = _xy(tf.location)
+        vel = hero.get_velocity()
+        speed = math.hypot(vel.x, vel.y)
+        f = tf.get_forward_vector()
+        fwd = np.array([f.x, f.y])
+        fwd = fwd / (np.linalg.norm(fwd) or 1.0)
+        acc = hero.get_acceleration()
+        accel = acc.x * fwd[0] + acc.y * fwd[1]
+        half_len = self._half_len
+
+        path = self.path
+        i = path.locate(ego)
+        i0, i1 = path.window(LOOKAHEAD_M + 5.0)
+        _, _, ego_along, _ = path.project(ego, i0, i1)
+        if lane_width is None:
+            lane_width = self._map.get_waypoint(tf.location).lane_width or 3.5
+
+        # Lateral offset and heading error against the nearest route point.
+        yaw_r = math.radians(path.yaw[i])
+        right = np.array([-math.sin(yaw_r), math.cos(yaw_r)])
+        lateral = float((ego - path.xy[i]) @ right)
+        heading = wrap180(tf.rotation.yaw - path.yaw[i])
+
+        cands = []
+        lead_gap, lead_closing = None, None
+        vru = False
+        actors = self._world.get_actors()
+
+        def near(loc, r):
+            return abs(loc.x - ego[0]) < r and abs(loc.y - ego[1]) < r
+
+        for a in actors.filter("vehicle.*"):
+            if a.id == hero.id:
+                continue
+            loc = a.get_location()
+            if not near(loc, LOOKAHEAD_M + 10.0):
+                continue
+            lat, _, along, u = self._rel(_xy(loc), i0, i1, ego_along)
+            if along <= 0.0 or along > LOOKAHEAD_M:
+                continue
+            if lat > 0.5 * lane_width + 0.3:
+                continue
+            v = a.get_velocity()
+            s_along = v.x * u[0] + v.y * u[1]
+            gap = max(0.0, along - half_len - a.bounding_box.extent.x)
+            if a.attributes.get("base_type") == "bicycle":
+                cands.append(("vru", gap, s_along))
+                vru = True
+                continue
+            cands.append(("lead_vehicle", gap, s_along))
+            if lead_gap is None or gap < lead_gap:
+                lead_gap, lead_closing = gap, speed - s_along
+
+        corridor = 0.5 * lane_width + 1.0
+        for w in actors.filter("walker.pedestrian.*"):
+            loc = w.get_location()
+            if not near(loc, LOOKAHEAD_M + 10.0):
+                continue
+            lat, signed, along, u = self._rel(_xy(loc), i0, i1, ego_along)
+            if along <= 0.0 or along > LOOKAHEAD_M:
+                continue
+            v = w.get_velocity()
+            v_n = -v.x * u[1] + v.y * u[0]          # velocity along the left normal
+            toward = -math.copysign(1.0, signed) * v_n
+            inside = lat <= corridor
+            entering = (not inside and lat < 6.0 and toward > 0.5
+                        and (lat - corridor) / toward < VRU_ENTRY_HORIZON_S)
+            if inside or entering:
+                vru = True
+                cands.append(("vru", max(0.0, along - half_len),
+                              v.x * u[0] + v.y * u[1]))
+
+        for p in actors.filter("static.prop.*"):
+            loc = p.get_location()
+            if not near(loc, LOOKAHEAD_M + 10.0):
+                continue
+            lat, _, along, _ = self._rel(_xy(loc), i0, i1, ego_along)
+            if 0.0 < along <= LOOKAHEAD_M and lat <= 0.5 * lane_width + 0.5:
+                cands.append(("static_obstacle",
+                              max(0.0, along - half_len - p.bounding_box.extent.x), 0.0))
+
+        # Traffic light whose stop line is on the route ahead.
+        light_state, light_gap = "none", None
+        for tl, stops in self._lights:
+            if np.abs(stops - ego).max(axis=1).min() > STOP_LINE_RANGE_M + 10.0:
+                continue
+            state = _LIGHT.get(tl.get_state())
+            if state is None:
+                continue
+            for q in stops:
+                lat, _, along, _ = self._rel(q, i0, i1, ego_along)
+                gap = along - half_len
+                if lat > 0.4 * lane_width or gap < -0.5 or gap >= STOP_LINE_RANGE_M:
+                    continue
+                gap = max(0.0, gap)
+                if light_gap is None or gap < light_gap:
+                    light_state, light_gap = state, gap
+        if light_state == "red" or (
+                light_state == "yellow"
+                and light_gap >= speed ** 2 / (2.0 * YELLOW_DECEL_MPS2)):
+            cands.append(("red_light", light_gap, 0.0))
+
+        # Stop sign on the route ahead that the ego has not stopped for yet.
+        stop_id, stop_gap = None, None
+        for sid, q in self._stops:
+            if np.abs(q - ego).max() > STOP_LINE_RANGE_M + 10.0:
+                continue
+            lat, _, along, _ = self._rel(q, i0, i1, ego_along)
+            gap = along - half_len
+            if lat > 0.4 * lane_width or gap < -0.5 or gap >= STOP_LINE_RANGE_M:
+                continue
+            if stop_gap is None or gap < stop_gap:
+                stop_id, stop_gap = sid, max(0.0, gap)
+        if stop_id is not None and stop_gap < 2.0 and speed < STOPPED_MPS:
+            self._served_stops.add(stop_id)
+        pending = stop_id is not None and stop_id not in self._served_stops
+        if pending:
+            cands.append(("stop_sign", stop_gap, 0.0))
+
+        # Junction phase from the route's own waypoints.
+        if path.is_junction[i]:
+            phase = "inside"
+            self._since_junction_m = 0.0
+        else:
+            self._since_junction_m += speed * self._dt
+            ahead = (path.S > path.S[i]) & (path.S <= path.S[i] + JUNCTION_LOOKAHEAD_M)
+            if path.is_junction[ahead].any():
+                phase = "approaching"
+            elif self._since_junction_m < JUNCTION_EXIT_M:
+                phase = "exiting"
+            else:
+                phase = "none"
+
+        kind, gap, obj_speed = resolve_binding(cands)
+        if kind == "none":
+            closing, ttc = None, None
+        else:
+            closing = speed - obj_speed
+            ttc = gap / closing if closing > 0.1 else float("inf")
+
+        return {
+            "x": float(ego[0]), "y": float(ego[1]), "yaw_deg": tf.rotation.yaw,
+            "ego_speed_mps": speed, "ego_accel_mps2": accel,
+            "route_index": i, "route_progress_m": float(ego_along),
+            "route_length_m": float(path.S[-1]),
+            "binding_kind": kind, "binding_gap_m": gap,
+            "binding_closing_mps": closing, "time_to_conflict_s": ttc,
+            "n_candidates": len(cands),
+            "light_state": light_state, "dist_to_stop_line_m": light_gap,
+            "stop_sign_pending": pending, "stop_sign_gap_m": stop_gap,
+            "vru_in_conflict_zone": vru,
+            "lateral_offset_m": lateral, "heading_error_deg": heading,
+            "lead_gap_m": lead_gap, "lead_closing_mps": lead_closing,
+            "junction_phase": phase,
+            "speed_limit_kmh": hero.get_speed_limit(),
+            # fixed until PDM-Lite labels exist
+            "lane_change_required": "none", "target_lane_free": None,
+            "bypass_required": False,
+        }
