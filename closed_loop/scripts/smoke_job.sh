@@ -103,6 +103,10 @@ EOF
 
 mkdir -p "$SHARED/record"
 chmod 777 "$SHARED/record"        # the server writes recorder files as user carla
+# Bench2Drive's evaluator opens leaderboard/data/weather.xml relative to the
+# working directory, so run it from the Bench2Drive root (as its own
+# run_evaluation.sh does). Every other path here is absolute.
+cd "$B2D"
 status=0
 for RUN in $RUNS; do
   echo "=== 4/5 route $ROUTE_ID: $RUN ==="
