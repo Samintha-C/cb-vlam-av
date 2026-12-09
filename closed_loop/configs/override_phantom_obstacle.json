@@ -1,0 +1,22 @@
+{
+  "description": "Paired counterfactual, braking from speed: on the first tick with the ego at 4 m/s or more, nothing real binding within 20 m, not inside a junction and 20 m of route left, place a static obstacle 15 m ahead along the route for 10 s. The phantom is then the nearest constraint, so the car should brake and stop before it (gap >= 0), then continue when the edit ends. 4 m/s, not cruise speed: on route 26956 the car spends most of the route under the 20 km/h (5.6 m/s) junction cap behind a lead vehicle. If no tick qualifies, the summary says it never triggered.",
+  "override": {
+    "edit": "phantom_obstacle",
+    "duration_s": 10.0,
+    "params": {
+      "distance_m": 15.0
+    },
+    "trigger": {
+      "concepts": {
+        "junction_phase": [
+          "none",
+          "approaching",
+          "exiting"
+        ]
+      },
+      "min_ego_speed_mps": 4.0,
+      "min_binding_gap_m": 20.0,
+      "min_route_remaining_m": 20.0
+    }
+  }
+}

@@ -1,0 +1,115 @@
+# Closed-loop smoke test: CARLA 0.9.15 + Bench2Drive, CPU only, no rendering.
+#
+# One pod, two containers sharing localhost and an emptyDir at /shared:
+#   carla-server  carlasim/carla:0.9.15 started with -nullrhi (no renderer, no
+#                 GPU). A native sidecar (initContainer, restartPolicy: Always),
+#                 so Kubernetes stops it when the client finishes and the Job
+#                 can complete. Its log goes to /shared/server.log.
+#   client        python:3.7 (Bench2Drive's Python). Clones this repo and runs
+#                 closed_loop/scripts/smoke_job.sh: installs the Leaderboard
+#                 client, runs Bench2Drive route 26956 (Town05, signalized right
+#                 turn) three times with closed_loop/concept_rule_agent.py
+#                 (baseline, a forced red light, a phantom obstacle), writes
+#                 results, per-tick concept logs and recorder files to
+#                 /sc-rwx-vol/cbvlam/closed_loop/smoke/<ts>/.
+#
+# Verified 2026-12-04: the 0.9.15 server runs with -nullrhi on a node with no GPU
+# and the Leaderboard client works against it. If a node ever refuses
+# (server.log), the fallback is the smallest GPU with -RenderOffScreen.
+#
+# Sizing (requests == limits), from the 2026-12-04 run's measured peaks (NRP
+# Prometheus; few samples, as the pod lived ~20 min):
+#   server 2 CPU / 8 Gi    used ~1.1 cores, 5.9 GiB peak (was 4 CPU / 12 Gi)
+#   client 1 CPU / 1 Gi    used ~0.5 cores, 0.16 GiB peak (was 2 CPU / 4 Gi)
+# Pod total 3 CPU / 9 Gi against ~1.6 cores / 6.1 GiB used: ~55% CPU, ~67% RAM,
+# inside NRP's 20-200% / 20-150% bounds.
+# The simulation ran ~2.2x real time. A node without the image cached spends
+# ~6-10 min pulling it (8.9 GB).
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-smoke
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-smoke
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 10800
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-smoke
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      initContainers:
+        - name: carla-server
+          image: carlasim/carla:0.9.15
+          restartPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /home/carla
+              echo "=== $(date -u +%FT%TZ) CarlaUE4.sh -nullrhi (no rendering, no GPU) ===" | tee -a /shared/server.log
+              ./CarlaUE4.sh -nullrhi -nosound -carla-rpc-port=2000 2>&1 | tee -a /shared/server.log
+          resources:
+            requests:
+              cpu: "2"
+              memory: "8Gi"
+            limits:
+              cpu: "2"
+              memory: "8Gi"
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      containers:
+        - name: client
+          image: python:3.7.17-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              exec bash /tmp/cb-vlam-av/closed_loop/scripts/smoke_job.sh
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: ROUTE_ID
+              value: "26956"
+            - name: OUT_ROOT
+              value: /sc-rwx-vol/cbvlam/closed_loop/smoke
+            - name: SERVER_WAIT_S
+              value: "900"
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol
+        - name: shared
+          emptyDir:
+            sizeLimit: 5Gi

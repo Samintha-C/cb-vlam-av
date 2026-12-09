@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from closed_loop import head, schema  # noqa: E402
 from closed_loop.geometry import RoutePath, resolve_binding, wrap180  # noqa: E402
-from closed_loop.interventions import OverrideSchedule, edit_red_light  # noqa: E402
+from closed_loop.interventions import (  # noqa: E402
+    OverrideSchedule, edit_phantom_obstacle, edit_red_light)
 
 
 def _raw(**kw):
@@ -23,7 +24,7 @@ def _raw(**kw):
         "stop_sign_pending": False, "vru_in_conflict_zone": False,
         "lateral_offset_m": 0.0, "heading_error_deg": 0.0,
         "lead_closing_mps": None, "junction_phase": "none", "speed_limit_kmh": 30.0,
-        "ego_speed_mps": 8.0,
+        "ego_speed_mps": 8.0, "route_progress_m": 10.0, "route_length_m": 100.0,
     }
     r.update(kw)
     return r
@@ -109,7 +110,8 @@ def test_red_light_edit_is_consistent():
     assert schema.spec("dist_to_stop_line")["edges"] == schema.spec("gap_to_binding_object")["edges"][:4]
     raw = _raw(light_state="green", dist_to_stop_line_m=12.0, ego_speed_mps=8.0)
     c = schema.discretize(raw)
-    e = edit_red_light(c, raw)
+    e, gap = edit_red_light(c, raw, {}, {})
+    assert gap == 12.0
     assert e["light_state_ego_lane"] == "red" and e["binding_constraint"] == "red_light"
     assert e["gap_to_binding_object"] == c["dist_to_stop_line"] == 3   # 10-20 m
     assert e["time_to_conflict"] == schema.bin_index("time_to_conflict", 12.0 / 8.0)
@@ -117,15 +119,33 @@ def test_red_light_edit_is_consistent():
     # a nearer lead vehicle stays binding
     raw2 = _raw(light_state="green", dist_to_stop_line_m=12.0, binding_kind="lead_vehicle",
                 binding_gap_m=4.0, time_to_conflict_s=1.5, lead_closing_mps=2.0)
-    e2 = edit_red_light(schema.discretize(raw2), raw2)
+    e2, _ = edit_red_light(schema.discretize(raw2), raw2, {}, {})
     assert e2["binding_constraint"] == "lead_vehicle" and e2["light_state_ego_lane"] == "red"
     # no light ahead: no-op
-    assert edit_red_light(schema.discretize(_raw()), _raw()) is None
+    assert edit_red_light(schema.discretize(_raw()), _raw(), {}, {}) == (None, None)
+
+
+def test_phantom_obstacle_brakes_monotonically_to_zero():
+    state, speeds, gaps = {}, [], []
+    for progress in range(10, 26):          # ego advances 15 m after the edit fires
+        raw = _raw(route_progress_m=float(progress))
+        e, gap = edit_phantom_obstacle(schema.discretize(raw), raw, state, {"distance_m": 15.0})
+        assert e["binding_constraint"] == "static_obstacle"
+        gaps.append(gap)
+        speeds.append(head.speed_head(e)[0])
+    assert gaps[0] == 15.0 and gaps[-1] == 0.0
+    assert all(a >= b for a, b in zip(speeds, speeds[1:])), speeds
+    assert speeds[-1] == 0.0 and speeds[0] > 0.0
+    # a nearer real constraint stays binding
+    raw = _raw(binding_kind="lead_vehicle", binding_gap_m=3.0, time_to_conflict_s=1.0,
+               lead_closing_mps=1.0)
+    e, _ = edit_phantom_obstacle(schema.discretize(raw), raw, {}, {"distance_m": 15.0})
+    assert e["binding_constraint"] == "lead_vehicle"
 
 
 def test_override_schedule_fires_once_for_duration():
     sched = OverrideSchedule({"edit": "red_light", "duration_s": 1.0,
-                              "trigger": {"light_state_ego_lane": "green",
+                              "trigger": {"concepts": {"light_state_ego_lane": "green"},
                                           "max_dist_to_stop_line_m": 25.0,
                                           "min_ego_speed_mps": 1.0}}, tick_hz=20)
     far = _raw(light_state="green", dist_to_stop_line_m=35.0)
@@ -135,8 +155,38 @@ def test_override_schedule_fires_once_for_duration():
         raw = far if t < 10 else near
         _, on = sched.apply(t, schema.discretize(raw), raw)
         applied.append(on)
+        if t == 10:
+            assert sched.last_gap_m == 20.0
     assert applied.index(True) == 10 and sum(applied) == 20 and sched.done
-    assert OverrideSchedule(None).apply(0, schema.discretize(_raw()), _raw()) == (schema.discretize(_raw()), False)
+    assert sched.last_gap_m is None
+    off = OverrideSchedule(None)
+    assert off.apply(0, schema.discretize(_raw()), _raw()) == (schema.discretize(_raw()), False)
+
+
+def test_trigger_ranges_and_lists():
+    cfg = {"edit": "phantom_obstacle", "params": {"distance_m": 15.0},
+           "trigger": {"concepts": {"binding_constraint": "none",
+                                    "junction_phase": ["none", "exiting"]},
+                       "min_ego_speed_mps": 4.0, "min_route_remaining_m": 30.0}}
+    s = OverrideSchedule(cfg)
+    assert not s._triggered(0, schema.discretize(_raw(ego_speed_mps=3.0)), _raw(ego_speed_mps=3.0))
+    r = _raw(junction_phase="inside")
+    assert not s._triggered(0, schema.discretize(r), r)
+    r = _raw(route_progress_m=80.0)                     # only 20 m left
+    assert not s._triggered(0, schema.discretize(r), r)
+    r = _raw(junction_phase="exiting")
+    assert s._triggered(0, schema.discretize(r), r)
+    s3 = OverrideSchedule({"edit": "phantom_obstacle", "trigger": {"min_binding_gap_m": 20.0}})
+    for kind, gap, ok in [("none", None, True), ("lead_vehicle", 12.0, False),
+                          ("lead_vehicle", 25.0, True)]:
+        r = _raw(binding_kind=kind, binding_gap_m=gap, time_to_conflict_s=None if gap is None else 5.0,
+                 lead_closing_mps=None if gap is None else 0.0)
+        assert s3._triggered(0, schema.discretize(r), r) == ok, (kind, gap)
+    s2 = OverrideSchedule({"edit": "red_light", "trigger": {"min_dist_to_stop_line_m": 8.0,
+                                                            "max_dist_to_stop_line_m": 25.0}})
+    for d, ok in [(None, False), (5.0, False), (12.0, True), (30.0, False)]:
+        r = _raw(light_state="green" if d else "none", dist_to_stop_line_m=d)
+        assert s2._triggered(0, schema.discretize(r), r) == ok, d
 
 
 def test_route_projection():

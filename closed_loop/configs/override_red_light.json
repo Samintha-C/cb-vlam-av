@@ -1,10 +1,10 @@
 {
-  "description": "Paired counterfactual: on the first approach to a green light (stop line within 25 m, ego moving), force the light to red for 10 s. The car should stop before the line, then continue.",
+  "description": "Paired counterfactual: on the first approach to a green light (stop line within 25 m, ego moving), force the light to red for 10 s. Tests holding at a real green light. On route 26956 the ego only reaches the light while it is red, so this fires at the line from a crawl; braking from speed is tested by override_phantom_obstacle.",
   "override": {
     "edit": "red_light",
     "duration_s": 10.0,
     "trigger": {
-      "light_state_ego_lane": "green",
+      "concepts": {"light_state_ego_lane": "green"},
       "max_dist_to_stop_line_m": 25.0,
       "min_ego_speed_mps": 1.0
     }

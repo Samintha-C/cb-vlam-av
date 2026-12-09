@@ -11,6 +11,8 @@ There is no residual. The head reads only concept values.
 
 Config (--agent-config, JSON; Bench2Drive appends "+<save_name>"):
   {"override": {...}}   see interventions.OverrideSchedule; omit for none
+Logs: override_gap_m is the distance the active edit is about (stop line or
+phantom obstacle), so the summary can check where the car stopped.
 Logs: one CSV row per tick in $CL_LOG_DIR (default "."), named after the route.
 
 Only a speedometer is requested, so the server never renders anything.
@@ -112,7 +114,7 @@ class ConceptRuleAgent(AutonomousAgent):
         self._writer.writerow(
             ["tick", "game_time_s", "x", "y", "yaw_deg", "speed_mps", "accel_mps2",
              "route_progress_m", "route_length_m", "throttle", "steer", "brake",
-             "v_target_kmh", "head_branch", "override_active"]
+             "v_target_kmh", "head_branch", "override_active", "override_gap_m"]
             + schema.NAMES + ["raw_" + c for c in RAW_COLUMNS] + ["slots"])
         print("[ConceptRuleAgent] {} concepts, {} slots, route {:.0f} m, log {}".format(
             len(schema.NAMES), schema.N_SLOTS, self._extractor.path.S[-1], path), flush=True)
@@ -141,7 +143,7 @@ class ConceptRuleAgent(AutonomousAgent):
              _fmt(raw["yaw_deg"]), _fmt(raw["ego_speed_mps"]), _fmt(raw["ego_accel_mps2"]),
              _fmt(raw["route_progress_m"]), _fmt(raw["route_length_m"]),
              _fmt(control.throttle), _fmt(control.steer), _fmt(control.brake),
-             _fmt(v_kmh), branch, int(edited)]
+             _fmt(v_kmh), branch, int(edited), _fmt(self._override.last_gap_m)]
             + [lab[n] for n in schema.NAMES]
             + [_fmt(raw[c]) for c in RAW_COLUMNS]
             + ["".join("1" if s else "0" for s in slots)])

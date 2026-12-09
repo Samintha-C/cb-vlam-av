@@ -3,8 +3,8 @@
 #
 # Runs in a python:3.7 container next to a CARLA 0.9.15 server container that was
 # started with -nullrhi (no rendering, no GPU). It installs the Leaderboard
-# client, runs one Bench2Drive route twice with the concept-routed rule agent
-# (baseline, then a forced red light), and writes everything to
+# client, runs one Bench2Drive route three times with the concept-routed rule
+# agent (baseline, a forced red light, a phantom obstacle), and writes everything to
 # $OUT_ROOT/<timestamp>/:
 #
 #   client.log  server.log  pip_freeze.txt  summary.txt
@@ -24,7 +24,7 @@ CARLA_PORT=${CARLA_PORT:-2000}
 SERVER_WAIT_S=${SERVER_WAIT_S:-900}
 OUT_ROOT=${OUT_ROOT:-/sc-rwx-vol/cbvlam/closed_loop/smoke}
 SHARED=${SHARED:-/shared}         # emptyDir shared with the server container
-RUNS=${RUNS:-"baseline override_red_light"}
+RUNS=${RUNS:-"baseline override_red_light override_phantom_obstacle"}
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 RUN_DIR="$OUT_ROOT/$(TZ='America/Los_Angeles' date +%Y%m%d_%H%M%S_%Z)"
