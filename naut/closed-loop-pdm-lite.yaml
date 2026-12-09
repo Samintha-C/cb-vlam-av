@@ -85,7 +85,9 @@ spec:
           args:
             - |
               set -eo pipefail
-              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+              # libglib2.0-0: PDM-Lite imports cv2 (via transfuser_utils), and even the
+              # headless OpenCV wheel links libgthread-2.0, which python:3.7-slim lacks.
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates libglib2.0-0
               git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
               exec bash /tmp/cb-vlam-av/closed_loop/scripts/run_routes.sh
           env:
