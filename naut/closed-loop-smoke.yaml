@@ -6,12 +6,13 @@
 #                 so Kubernetes stops it when the client finishes and the Job
 #                 can complete. Its log goes to /shared/server.log.
 #   client        python:3.7 (Bench2Drive's Python). Clones this repo and runs
-#                 closed_loop/scripts/smoke_job.sh: installs the Leaderboard
-#                 client, runs Bench2Drive route 26956 (Town05, signalized right
-#                 turn) three times with closed_loop/concept_rule_agent.py
-#                 (baseline, a forced red light, a phantom obstacle), writes
-#                 results, per-tick concept logs and recorder files to
-#                 /sc-rwx-vol/cbvlam/closed_loop/smoke/<ts>/.
+#                 closed_loop/scripts/run_routes.sh: installs the Leaderboard
+#                 client and the harness (carla_garage's Bench2Drive fork), runs
+#                 Bench2Drive route 26956 (Town05, signalized right turn) three
+#                 times with closed_loop/concept_rule_agent.py (baseline, a
+#                 forced red light, a phantom obstacle), writes results,
+#                 per-tick concept logs and recorder files to
+#                 /sc-rwx-vol/cbvlam/closed_loop/smoke/<ts>/26956/<run>/.
 #
 # Verified 2026-12-04: the 0.9.15 server runs with -nullrhi on a node with no GPU
 # and the Leaderboard client works against it. If a node ever refuses
@@ -84,12 +85,14 @@ spec:
               set -eo pipefail
               apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
               git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
-              exec bash /tmp/cb-vlam-av/closed_loop/scripts/smoke_job.sh
+              exec bash /tmp/cb-vlam-av/closed_loop/scripts/run_routes.sh
           env:
             - name: PYTHONUNBUFFERED
               value: "1"
-            - name: ROUTE_ID
+            - name: ROUTE_IDS
               value: "26956"
+            - name: RUNS
+              value: "baseline override_red_light override_phantom_obstacle"
             - name: OUT_ROOT
               value: /sc-rwx-vol/cbvlam/closed_loop/smoke
             - name: SERVER_WAIT_S

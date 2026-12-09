@@ -1,12 +1,15 @@
 # closed_loop: CARLA / Bench2Drive closed-loop work
 
-Status (2026-12-09): the smoke test ran on 2026-12-04
-(`/sc-rwx-vol/cbvlam/closed_loop/smoke/20261204_214801_PST/`). CARLA runs on a
-CPU-only node at ~2.2x real time, and the agent completed route 26956 in both
-runs (driving score 60; the one penalty is a junction collision, expected
-while `junction_yield` is held fixed). The red-light edit held the car at a
-green light, but it fired from a crawl at the line. A third run, a phantom
-obstacle, tests braking from speed; it has not run yet.
+Status (2026-12-09):
+- **Smoke test passed** (`/sc-rwx-vol/cbvlam/closed_loop/smoke/20261209_094204_PST/`).
+  CARLA runs on a CPU-only node at ~2.2x real time. The concept agent completes
+  route 26956 (driving score 60; the one penalty is a junction collision,
+  expected while `junction_yield` is held fixed). Runs are deterministic: the
+  edited runs match the baseline to 0.000 m until the edit, and the baseline
+  repeated a run from five days earlier exactly. Both edits stop the car before
+  their point; braking from cruise speed is untested (26956 has no free stretch).
+- **Stage 2, PDM-Lite as the reference agent:** written, not yet run
+  (`naut/closed-loop-pdm-lite.yaml`, 7 routes, both agents).
 
 The open-loop nuScenes bottleneck wasn't steerable. The concepts were
 descriptive, a 128-dim residual bypassed them, and the head stayed near its
@@ -62,21 +65,41 @@ CARLA state -> extract.py -> raw measurements -> schema.discretize -> 15 concept
 | `extract.py` | concept measurements from the CARLA API |
 | `concept_rule_agent.py` | the Leaderboard agent; per-tick CSV log |
 | `run_b2d.py` | Bench2Drive's evaluator, connecting to an already-running server instead of launching one |
-| `scripts/smoke_job.sh` | what the cluster job runs |
-| `scripts/summarize_smoke.py` | scores, concept coverage, override effect and the paired comparison with the baseline |
+| `configs/*.json` | one per run: the agent (`concept` or `pdm_lite`) and any intervention |
+| `scripts/run_routes.sh` | what the cluster jobs run: routes × runs on the harness |
+| `scripts/summarize_runs.py` | per route and run: scores, concept coverage, override effect, the paired comparison with the baseline, PDM-Lite's published result |
 | `tests/test_offline.py` | CARLA-free checks (`python closed_loop/tests/test_offline.py`) |
 
-## Running the smoke test
-The job is `naut/closed-loop-smoke.yaml`. It is CPU only: CARLA runs with
-`-nullrhi` and the agent requests only a speedometer.
-- **Route:** Bench2Drive route 26956 (Town05, signalized right turn), run three
-  times: baseline, the forced red light, the phantom obstacle. The edited runs
-  are compared tick by tick with the baseline (`summarize_smoke.py` reports
-  whether they match before the edit).
-- **Code:** the pod clones this repo, so push before applying.
-- **Outputs** go to `/sc-rwx-vol/cbvlam/closed_loop/smoke/<timestamp>/`:
-  - `summary.txt`;
-  - per run: `results.json`, `ticks_*.csv` and `record/`;
+## The harness
+Bench2Drive as forked in carla_garage (`autonomousvision/carla_garage`, branch
+`leaderboard_2`, folder `Bench2Drive/`, pinned in `run_routes.sh`). Against
+upstream Bench2Drive (55831bf, which the smoke test used until 2026-12-09) it
+adds only:
+- the hooks PDM-Lite reads (scenarios register their actors in
+  `CarlaDataProvider.active_scenarios`; the agent keeps the dense route);
+- `weather.xml` read from `$WORK_DIR`;
+- Python 3.9+ fixes (`list(elem)` for `getchildren()`, no `pkg_resources`).
+
+The scoring code is identical. PDM-Lite's published Bench2Drive results
+(DS 97.0, success rate 92.3%) come from this fork, and the fork ships them
+(`pdm_lite_b2d_traj/`), so the summary can set each route next to them.
+
+## Running
+The jobs are CPU only: CARLA runs with `-nullrhi`, the concept agent requests
+only a speedometer and PDM-Lite only an IMU. The pod clones this repo, so push
+before applying.
+- **`naut/closed-loop-smoke.yaml`:** route 26956 (Town05, signalized right
+  turn), run three times: baseline, the forced red light, the phantom obstacle.
+  The edited runs are compared tick by tick with the baseline.
+- **`naut/closed-loop-pdm-lite.yaml`:** both agents on 7 base-town routes that
+  PDM-Lite scored 100 on (signalized junction, pedestrian crossing, hard brake,
+  parked obstacle, unsignalized left turn, red-light runner, emergency vehicle).
+  It checks that PDM-Lite reproduces its published scores here, and shows what
+  the concept agent misses with three concepts held fixed.
+- **Outputs** go to `/sc-rwx-vol/cbvlam/closed_loop/<job>/<timestamp>/`:
+  - `summary.txt`, `server_maps.txt` (which towns the server image has);
+  - per route and run (`<route>/<run>/`): `results.json`, `record/`, and for
+    the concept agent `ticks_*.csv`;
   - `client.log` and `server.log`.
 
 Pass/fail is about the harness, not driving score:
@@ -90,7 +113,7 @@ If the server doesn't start, check `server.log`. The fallback is the same pod
 on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
 
 ## Next stages
-1. Reference agent: PDM-Lite on the same harness.
+1. Reference agent: PDM-Lite on the same harness (written; first run pending).
 2. Instrument PDM-Lite for concept labels, including the three held fixed here.
 3. Ground-truth-concept agent with a learned head (small MLP over speed
    classes). This tests whether the vocabulary is complete and whether edits

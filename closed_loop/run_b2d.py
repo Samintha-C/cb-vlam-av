@@ -1,11 +1,12 @@
 """Bench2Drive's Leaderboard evaluator, pointed at a CARLA server that is already running.
 
 Bench2Drive's `LeaderboardEvaluator._setup_simulation` launches CarlaUE4.sh
-itself, from $CARLA_ROOT, then sleeps 30 s. On the cluster the server runs in
-its own container (naut/closed-loop-smoke.yaml), so this wrapper replaces that
-one method: connect to --host/--port, set synchronous mode at 20 Hz with
-rendering off, start the Traffic Manager. Everything else (routes, scenarios,
-scoring, the results JSON, the recorder) is Bench2Drive's code unchanged.
+itself, from $CARLA_ROOT, then sleeps (30 s upstream, 60 s in carla_garage's
+fork, which scripts/run_routes.sh uses). On the cluster the server runs in its
+own container (naut/closed-loop-*.yaml), so this wrapper replaces that one
+method: connect to --host/--port, set synchronous mode at 20 Hz with rendering
+off, start the Traffic Manager. Everything else (routes, scenarios, scoring, the
+results JSON, the recorder) is the harness's code unchanged.
 
 Usage: same arguments as leaderboard/leaderboard/leaderboard_evaluator.py.
 """

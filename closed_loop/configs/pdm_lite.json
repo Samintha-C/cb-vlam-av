@@ -1,0 +1,4 @@
+{
+  "agent": "pdm_lite",
+  "description": "Reference agent: PDM-Lite, the privileged rule-based expert (team_code/autopilot.py in carla_garage's Bench2Drive fork), unchanged. It reads ground truth from the simulator, including CarlaDataProvider.active_scenarios. Published on Bench2Drive: DS 97.0, success rate 92.3% (carla_garage pdm_lite_b2d_traj/merged.json). The agent ignores this file except for the save name the evaluator appends."
+}

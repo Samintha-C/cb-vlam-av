@@ -1,0 +1,120 @@
+# Closed-loop stage 2: PDM-Lite as the reference agent, on the same harness as
+# the concept agent. CARLA 0.9.15 + Bench2Drive (carla_garage's fork), CPU only,
+# no rendering.
+#
+# Same pod as naut/closed-loop-smoke.yaml (CARLA server as a native sidecar,
+# python:3.7 client running closed_loop/scripts/run_routes.sh). The client runs
+# two agents on each route below:
+#   baseline  closed_loop/concept_rule_agent.py, no intervention
+#   pdm_lite  PDM-Lite (team_code/autopilot.py in the harness), unchanged
+# and writes /sc-rwx-vol/cbvlam/closed_loop/pdm_lite/<ts>/<route>/<run>/ plus a
+# summary that sets each route next to PDM-Lite's published result.
+#
+# Routes: base towns only (Town03-05; Town11-15 may not be in the server image,
+# which server_maps.txt will show), each one PDM-Lite scored DS 100 on:
+#   26956 Town05 SignalizedJunctionRightTurn      (harness check: the concept
+#                                                  baseline should repeat the
+#                                                  2026-12-09 smoke run exactly)
+#   27529 Town04 PedestrianCrossing               vru_in_conflict_zone
+#   26406 Town04 HardBreakRoute                   lead vehicle braking
+#   25318 Town05 ParkedObstacle                   bypass_required (held fixed
+#                                                  in the concept agent)
+#   26990 Town03 NonSignalizedJunctionLeftTurn    junction_yield (held fixed)
+#   26950 Town03 OppositeVehicleRunningRedLight   junction_yield (held fixed)
+#   25378 Town03 YieldToEmergencyVehicle          lane_change_required (fixed)
+#
+# Sizing (requests == limits), from the smoke runs on Town05 (server ~1.1 cores,
+# 5.9 GiB peak; client ~0.5 cores, 0.16 GiB):
+#   server 2 CPU / 10 Gi   two more towns than the smoke run, and map reloads
+#   client 1 CPU / 2 Gi    PDM-Lite adds torch (CPU build), scipy and its
+#                          per-town speed-limit tables
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-pdm-lite
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-pdm-lite
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 10800
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-pdm-lite
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      initContainers:
+        - name: carla-server
+          image: carlasim/carla:0.9.15
+          restartPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /home/carla
+              echo "=== $(date -u +%FT%TZ) CarlaUE4.sh -nullrhi (no rendering, no GPU) ===" | tee -a /shared/server.log
+              ./CarlaUE4.sh -nullrhi -nosound -carla-rpc-port=2000 2>&1 | tee -a /shared/server.log
+          resources:
+            requests:
+              cpu: "2"
+              memory: "10Gi"
+            limits:
+              cpu: "2"
+              memory: "10Gi"
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      containers:
+        - name: client
+          image: python:3.7.17-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              exec bash /tmp/cb-vlam-av/closed_loop/scripts/run_routes.sh
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: ROUTE_IDS
+              value: "26956 27529 26406 25318 26990 26950 25378"
+            - name: RUNS
+              value: "baseline pdm_lite"
+            - name: OUT_ROOT
+              value: /sc-rwx-vol/cbvlam/closed_loop/pdm_lite
+            - name: SERVER_WAIT_S
+              value: "900"
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol
+        - name: shared
+          emptyDir:
+            sizeLimit: 5Gi
