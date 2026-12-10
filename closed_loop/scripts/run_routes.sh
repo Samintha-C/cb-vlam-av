@@ -50,7 +50,10 @@ collect() {
     done
   done
   echo "=== outputs in $RUN_DIR ==="
-  ls -laR "$RUN_DIR" | head -80
+  # head closes the pipe once the listing passes 80 lines; under pipefail ls's
+  # SIGPIPE (141) would otherwise become the job's exit code. The EXIT trap keeps
+  # the script's original status, so real failures still fail the job.
+  ls -laR "$RUN_DIR" | head -80 || true
 }
 trap collect EXIT
 

@@ -16,17 +16,24 @@ def wrap180(deg):
 
 class RoutePath(object):
 
-    def __init__(self, xy, yaw_deg, is_junction):
+    def __init__(self, xy, yaw_deg, is_junction, z=None):
         self.xy = np.asarray(xy, dtype=float)
         if len(self.xy) < 2:
             raise ValueError("route needs at least two points")
         self.yaw = np.asarray(yaw_deg, dtype=float)
         self.is_junction = np.asarray(is_junction, dtype=bool)
+        # Road-surface height of each route point. Projection stays 2D; z only
+        # tells objects on the route's level from ones above or below it.
+        self.z = np.zeros(len(self.xy)) if z is None else np.asarray(z, dtype=float)
         seg = np.diff(self.xy, axis=0)
         self.seg_len = np.hypot(seg[:, 0], seg[:, 1])
         self.S = np.concatenate([[0.0], np.cumsum(self.seg_len)])
         self.n = len(self.xy)
         self.i = 0  # index of the route point nearest the ego, kept between ticks
+
+    def z_at(self, along):
+        """Route height at an along-route position (m), clamped to the ends."""
+        return float(np.interp(along, self.S, self.z))
 
     def locate(self, q, back=5, ahead=80):
         """Nearest route point to q, searched around the previous one."""

@@ -3,9 +3,11 @@
 Run from the repo root:  python closed_loop/tests/test_offline.py   (or pytest)
 """
 
+import fnmatch
 import math
 import os
 import sys
+import types
 
 import numpy as np
 
@@ -204,6 +206,105 @@ def test_route_projection():
     assert resolve_binding([]) == ("none", None, None)
     assert resolve_binding([("lead_vehicle", 8.0, 3.0), ("red_light", 5.0, 0.0)])[0] == "red_light"
     assert wrap180(190.0) == -170.0 and wrap180(-180.0) == -180.0
+
+
+def test_route_height():
+    p = RoutePath([(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)], [0.0] * 3, [False] * 3)
+    assert p.z_at(5.0) == 0.0                      # no z given: flat
+    p = RoutePath([(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)], [0.0] * 3, [False] * 3,
+                  [0.0, 1.0, 3.0])
+    assert abs(p.z_at(15.0) - 2.0) < 1e-9
+    assert p.z_at(-5.0) == 0.0 and p.z_at(99.0) == 3.0   # clamped at the ends
+
+
+# --- ConceptExtractor.measure() against stand-in CARLA objects ---------------
+
+def _import_extract():
+    """extract.py needs carla only for the light-state enum; stub it offline."""
+    try:
+        import carla  # noqa: F401
+    except ImportError:
+        stub = types.ModuleType("carla")
+        stub.TrafficLightState = types.SimpleNamespace(Red="Red", Yellow="Yellow",
+                                                       Green="Green")
+        sys.modules["carla"] = stub
+    from closed_loop import extract
+    return extract
+
+
+class _V(object):
+    def __init__(self, x=0.0, y=0.0, z=0.0):
+        self.x, self.y, self.z = x, y, z
+
+
+class _Actors(list):
+    def filter(self, pattern):
+        return [a for a in self if fnmatch.fnmatch(a.type_id, pattern)]
+
+
+class _Actor(object):
+    def __init__(self, aid, type_id, xyz, half_len=2.0):
+        self.id, self.type_id = aid, type_id
+        self._loc = _V(*xyz)
+        self.bounding_box = types.SimpleNamespace(extent=_V(half_len, 1.0, 0.8))
+        self.attributes = {}
+
+    def get_location(self):
+        return self._loc
+
+    def get_velocity(self):
+        return _V()
+
+    def get_acceleration(self):
+        return _V()
+
+    def get_transform(self):
+        return types.SimpleNamespace(location=self._loc, rotation=types.SimpleNamespace(yaw=0.0),
+                                     get_forward_vector=lambda: _V(1.0, 0.0, 0.0))
+
+    def get_speed_limit(self):
+        return 30.0
+
+
+def _measure(others, grade=0.0, ego_x=10.0):
+    """Ego stopped at ego_x on a 100 m straight road heading east, rising at `grade`."""
+    extract = _import_extract()
+    route = [types.SimpleNamespace(
+        transform=types.SimpleNamespace(location=_V(float(i), 0.0, grade * i),
+                                        rotation=types.SimpleNamespace(yaw=0.0)),
+        is_junction=False) for i in range(101)]
+    hero = _Actor(1, "vehicle.lincoln.mkz", (ego_x, 0.0, grade * ego_x))
+    world = types.SimpleNamespace(get_actors=lambda: _Actors([hero] + others))
+    cmap = types.SimpleNamespace(get_waypoint=lambda loc: types.SimpleNamespace(lane_width=3.5))
+    return extract.ConceptExtractor(world, cmap, hero, route, 0.05).measure()
+
+
+def test_hidden_scenario_walkers_under_ego_are_ignored():
+    # Route 27529: PedestrianCrossing parks its walkers 100 m below the ego's own
+    # x, y (MovePedestrianWithEgo). In 2D they sit a hair ahead: a VRU at gap 0.
+    hidden = [_Actor(10 + k, "walker.pedestrian.0001", (10.0 + d, 0.0, -100.0))
+              for k, d in enumerate((1e-3, 0.0, 2e-3))]
+    m = _measure(hidden)
+    assert m["binding_kind"] == "none" and not m["vru_in_conflict_zone"], m
+    assert m["n_candidates"] == 0
+    # the same walker at road level (origin ~1 m up) is a VRU at gap 0
+    m = _measure([_Actor(10, "walker.pedestrian.0001", (10.001, 0.0, 1.0))])
+    assert m["binding_kind"] == "vru" and m["binding_gap_m"] == 0.0, m
+
+
+def test_overpass_traffic_is_ignored():
+    m = _measure([_Actor(20, "vehicle.audi.tt", (30.0, 0.0, 8.0)),    # on an overpass
+                  _Actor(21, "vehicle.audi.tt", (40.0, 0.0, 0.0))])   # on our road
+    assert m["binding_kind"] == "lead_vehicle" and m["n_candidates"] == 1, m
+    assert abs(m["binding_gap_m"] - (30.0 - 2.0 - 2.0)) < 1e-6
+
+
+def test_height_is_measured_from_the_road_not_the_ego():
+    # 10% grade: a car 50 m ahead is 5 m above the ego but on the road surface.
+    m = _measure([_Actor(20, "vehicle.audi.tt", (60.0, 0.0, 6.0)),
+                  _Actor(30, "walker.pedestrian.0001", (10.001, 0.0, 1.0 - 100.0))], grade=0.1)
+    assert m["binding_kind"] == "lead_vehicle" and m["n_candidates"] == 1, m
+    assert abs(m["binding_gap_m"] - (50.0 - 2.0 - 2.0)) < 1e-6
 
 
 if __name__ == "__main__":

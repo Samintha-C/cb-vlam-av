@@ -15,6 +15,15 @@ Known simplifications:
 - a yellow light binds only if the ego can still stop comfortably before it
 - stop points are lane-centre waypoints: light stop waypoints, and the lane
   waypoint at each stop sign's trigger volume
+
+Objects and stop points more than LEVEL_TOL_M above or below the route's road
+surface are ignored. Projection is 2D, and without this check two things land
+on the route: overpasses and the roads under them, and scenario actors that
+Bench2Drive hides under the map until their trigger fires. PedestrianCrossing,
+DynamicObjectCrossing, ParkingCrossingPedestrian and
+VehicleTurningRoutePedestrian keep their walkers 100 m below the ego's own x, y
+(MovePedestrianWithEgo); seen in 2D they are a VRU at gap 0, the agent never
+moves, and the trigger never fires (route 27529, 2026-12-09).
 """
 
 import math
@@ -32,6 +41,9 @@ JUNCTION_EXIT_M = 10.0
 YELLOW_DECEL_MPS2 = 3.0     # a yellow binds only if stoppable at this decel
 VRU_ENTRY_HORIZON_S = 2.0
 STOPPED_MPS = 0.1           # ScenarioRunner's stop-sign speed threshold
+LEVEL_TOL_M = 4.0           # max height off the route's road surface. Walker
+                            # origins sit ~1 m up; hidden actors are 50-500 m
+                            # down; overpasses clear by more than 5 m
 
 _LIGHT = {
     carla.TrafficLightState.Red: "red",
@@ -56,20 +68,24 @@ class ConceptExtractor(object):
         self.path = RoutePath(
             [(w.transform.location.x, w.transform.location.y) for w in route_waypoints],
             [w.transform.rotation.yaw for w in route_waypoints],
-            [w.is_junction for w in route_waypoints])
+            [w.is_junction for w in route_waypoints],
+            [w.transform.location.z for w in route_waypoints])
 
         # Static scene elements, read once.
         self._lights = []
         for tl in world.get_actors().filter("*traffic_light*"):
-            pts = [(w.transform.location.x, w.transform.location.y)
-                   for w in tl.get_stop_waypoints()]
-            if pts:
-                self._lights.append((tl, np.array(pts, dtype=float)))
+            wps = tl.get_stop_waypoints()
+            if wps:
+                self._lights.append((
+                    tl,
+                    np.array([(w.transform.location.x, w.transform.location.y) for w in wps],
+                             dtype=float),
+                    np.array([w.transform.location.z for w in wps], dtype=float)))
         self._stops = []
         for s in world.get_actors().filter("traffic.stop"):
             loc = s.get_transform().transform(s.trigger_volume.location)
             wp = cmap.get_waypoint(loc)
-            self._stops.append((s.id, _xy(wp.transform.location)))
+            self._stops.append((s.id, _xy(wp.transform.location), wp.transform.location.z))
         self._served_stops = set()
         self._since_junction_m = math.inf
 
@@ -77,6 +93,10 @@ class ConceptExtractor(object):
     def _rel(self, q, i0, i1, ego_along):
         lat, signed, along, u = self.path.project(q, i0, i1)
         return lat, signed, along - ego_along, u
+
+    def _off_level(self, z, along, ego_along):
+        """True if height z is off the route's road surface at `along` (relative)."""
+        return abs(z - self.path.z_at(along + ego_along)) > LEVEL_TOL_M
 
     def measure(self, lane_width=None):
         hero = self._hero
@@ -121,7 +141,7 @@ class ConceptExtractor(object):
             lat, _, along, u = self._rel(_xy(loc), i0, i1, ego_along)
             if along <= 0.0 or along > LOOKAHEAD_M:
                 continue
-            if lat > 0.5 * lane_width + 0.3:
+            if lat > 0.5 * lane_width + 0.3 or self._off_level(loc.z, along, ego_along):
                 continue
             v = a.get_velocity()
             s_along = v.x * u[0] + v.y * u[1]
@@ -142,6 +162,8 @@ class ConceptExtractor(object):
             lat, signed, along, u = self._rel(_xy(loc), i0, i1, ego_along)
             if along <= 0.0 or along > LOOKAHEAD_M:
                 continue
+            if self._off_level(loc.z, along, ego_along):
+                continue
             v = w.get_velocity()
             v_n = -v.x * u[1] + v.y * u[0]          # velocity along the left normal
             toward = -math.copysign(1.0, signed) * v_n
@@ -158,22 +180,25 @@ class ConceptExtractor(object):
             if not near(loc, LOOKAHEAD_M + 10.0):
                 continue
             lat, _, along, _ = self._rel(_xy(loc), i0, i1, ego_along)
-            if 0.0 < along <= LOOKAHEAD_M and lat <= 0.5 * lane_width + 0.5:
+            if (0.0 < along <= LOOKAHEAD_M and lat <= 0.5 * lane_width + 0.5
+                    and not self._off_level(loc.z, along, ego_along)):
                 cands.append(("static_obstacle",
                               max(0.0, along - half_len - p.bounding_box.extent.x), 0.0))
 
         # Traffic light whose stop line is on the route ahead.
         light_state, light_gap = "none", None
-        for tl, stops in self._lights:
+        for tl, stops, stops_z in self._lights:
             if np.abs(stops - ego).max(axis=1).min() > STOP_LINE_RANGE_M + 10.0:
                 continue
             state = _LIGHT.get(tl.get_state())
             if state is None:
                 continue
-            for q in stops:
+            for q, qz in zip(stops, stops_z):
                 lat, _, along, _ = self._rel(q, i0, i1, ego_along)
                 gap = along - half_len
                 if lat > 0.4 * lane_width or gap < -0.5 or gap >= STOP_LINE_RANGE_M:
+                    continue
+                if self._off_level(qz, along, ego_along):
                     continue
                 gap = max(0.0, gap)
                 if light_gap is None or gap < light_gap:
@@ -185,12 +210,14 @@ class ConceptExtractor(object):
 
         # Stop sign on the route ahead that the ego has not stopped for yet.
         stop_id, stop_gap = None, None
-        for sid, q in self._stops:
+        for sid, q, qz in self._stops:
             if np.abs(q - ego).max() > STOP_LINE_RANGE_M + 10.0:
                 continue
             lat, _, along, _ = self._rel(q, i0, i1, ego_along)
             gap = along - half_len
             if lat > 0.4 * lane_width or gap < -0.5 or gap >= STOP_LINE_RANGE_M:
+                continue
+            if self._off_level(qz, along, ego_along):
                 continue
             if stop_gap is None or gap < stop_gap:
                 stop_id, stop_gap = sid, max(0.0, gap)

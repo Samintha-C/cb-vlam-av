@@ -8,8 +8,14 @@ Status (2026-12-09):
   edited runs match the baseline to 0.000 m until the edit, and the baseline
   repeated a run from five days earlier exactly. Both edits stop the car before
   their point; braking from cruise speed is untested (26956 has no free stretch).
-- **Stage 2, PDM-Lite as the reference agent:** written, not yet run
-  (`naut/closed-loop-pdm-lite.yaml`, 7 routes, both agents).
+- **Stage 2, PDM-Lite as the reference agent, ran**
+  (`/sc-rwx-vol/cbvlam/closed_loop/pdm_lite/20261209_113722_PST/`, 7 routes,
+  both agents). PDM-Lite scored DS 100 on all 7, as published. The concept agent
+  averaged DS 60.4: it waits behind the parked car (25318), doesn't yield to the
+  emergency vehicle (25378), hits cross traffic (26956, 26990), and never moved
+  on 27529 because it read the scenario's hidden walkers, parked 100 m under the
+  ego, as a VRU at 0 m. `extract.py` now ignores anything off the route's level
+  (see below); 27529 needs a rerun to confirm.
 
 The open-loop nuScenes bottleneck wasn't steerable. The concepts were
 descriptive, a 128-dim residual bypassed them, and the head stayed near its
@@ -41,6 +47,11 @@ CARLA state -> extract.py -> raw measurements -> schema.discretize -> 15 concept
   PDM-Lite's decision logic and are held at none or n/a: `lane_change_required`,
   `target_lane_free` and `bypass_required` (plus the `junction_yield` value of
   `binding_constraint`).
+- **Measurement.** `extract.py` projects actors and stop points onto the route
+  in 2D, and drops anything more than 4 m above or below the route's road
+  surface at that point. Without that check, overpasses land on the route, and so
+  do the walkers four Bench2Drive scenarios hide 100 m under the ego until their
+  trigger fires.
 - **Head.** It cruises at the speed-limit class, caps at 20 km/h near
   junctions, and below a binding constraint follows the stopping profile
   `sqrt(2·3·(d − 1))`. Here d is the lower edge of the gap bin, so the speed is
@@ -113,7 +124,8 @@ If the server doesn't start, check `server.log`. The fallback is the same pod
 on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
 
 ## Next stages
-1. Reference agent: PDM-Lite on the same harness (written; first run pending).
+1. Reference agent: PDM-Lite on the same harness (ran 2026-12-09; reproduces its
+   published scores).
 2. Instrument PDM-Lite for concept labels, including the three held fixed here.
 3. Ground-truth-concept agent with a learned head (small MLP over speed
    classes). This tests whether the vocabulary is complete and whether edits
