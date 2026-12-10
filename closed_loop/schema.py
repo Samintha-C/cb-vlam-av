@@ -144,7 +144,7 @@ CONCEPTS = [
      "values": ["50", "80", "100", "120"],
      "na": False, "source": "map", "time": "instant", "smoke": "computed",
      "desc": "Speed limit (km/h) from the per-map limit files PDM-Lite uses "
-             "(extract.route_speed_limits), bucketed at 65 / 90 / 110. "
+             "(perceive.route_speed_limits), bucketed at 65 / 90 / 110. "
              "Town01-05 and 10HD have 50, 80 and 100; Town12/13 add 120. "
              "Until 2026-12-09 this read the ego's get_speed_limit(), which "
              "stays at CARLA's default 30 until a sign is passed.",

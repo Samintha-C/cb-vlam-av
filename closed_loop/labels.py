@@ -159,7 +159,7 @@ def _pass_side(scen_type, direction):
 def derive(raw, pdm):
     """One logged tick -> (expert concept raw values, targets, notes).
 
-    raw: the extractor's measurements (extract.py measure()).
+    raw: the extractor's measurements (extract.concepts_from_scene).
     pdm: PDM-Lite's state for the tick, keys as pdm_label_agent.PDM_COLUMNS
          without the "pdm_" prefix (strings from the CSV are fine).
 

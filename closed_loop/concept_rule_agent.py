@@ -1,7 +1,8 @@
 """Leaderboard agent for the closed-loop smoke test: a fully transparent CBM.
 
 Each tick:
-  CARLA state --extract.py--> raw measurements --schema.discretize--> concepts
+  CARLA state --perceive.py--> Scene --extract.py--> raw measurements
+  --schema.discretize--> concepts
   --interventions (off unless configured)--> concepts --head.speed_head--> v*
   BasicAgent's local planner follows the dense route at v* (its PID controller).
 
@@ -30,8 +31,8 @@ from agents.navigation.basic_agent import BasicAgent
 from leaderboard.autoagents.autonomous_agent import AutonomousAgent, Track
 from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
 
-from closed_loop import head, schema
-from closed_loop.extract import ConceptExtractor
+from closed_loop import extract, head, schema
+from closed_loop.perceive import TruthPerceiver
 from closed_loop.interventions import OverrideSchedule
 
 TICK_HZ = 20.0
@@ -72,7 +73,7 @@ class ConceptRuleAgent(AutonomousAgent):
         self._override = OverrideSchedule(self._cfg.get("override"), TICK_HZ)
 
         self._agent = None
-        self._extractor = None
+        self._perceiver = None
         self._tick = 0
         self._log_file = None
         self._writer = None
@@ -106,7 +107,8 @@ class ConceptRuleAgent(AutonomousAgent):
         self._agent = BasicAgent(hero, target_speed=30.0, opt_dict=dict(CONTROLLER_OPTS),
                                  map_inst=cmap)
         self._agent.set_global_plan([(w, opt) for w, (_, opt) in zip(route_wps, self._dense_route)])
-        self._extractor = ConceptExtractor(world, cmap, hero, route_wps, 1.0 / TICK_HZ)
+        self._perceiver = TruthPerceiver(world, cmap, hero, route_wps, 1.0 / TICK_HZ,
+                                         commands=[opt for _, opt in self._dense_route])
 
         path = os.path.join(self._log_dir, "ticks_{}.csv".format(self._save_name))
         self._log_file = open(path, "w", newline="")
@@ -117,7 +119,7 @@ class ConceptRuleAgent(AutonomousAgent):
              "v_target_kmh", "head_branch", "override_active", "override_gap_m"]
             + schema.NAMES + ["raw_" + c for c in RAW_COLUMNS] + ["slots"])
         print("[ConceptRuleAgent] {} concepts, {} slots, route {:.0f} m, log {}".format(
-            len(schema.NAMES), schema.N_SLOTS, self._extractor.path.S[-1], path), flush=True)
+            len(schema.NAMES), schema.N_SLOTS, self._perceiver.path.S[-1], path), flush=True)
         return True
 
     def run_step(self, input_data, timestamp):
@@ -125,7 +127,8 @@ class ConceptRuleAgent(AutonomousAgent):
             self._init()
             return carla.VehicleControl()   # one idle tick while setting up
 
-        raw = self._extractor.measure()
+        scene = self._perceiver.perceive(self._tick, timestamp)
+        raw = extract.concepts_from_scene(scene, self._perceiver.path)
         concepts = schema.discretize(raw)
         concepts, edited = self._override.apply(self._tick, concepts, raw)
         slots = schema.encode(concepts)
@@ -157,4 +160,4 @@ class ConceptRuleAgent(AutonomousAgent):
             self._log_file.close()
             self._log_file = None
         self._agent = None
-        self._extractor = None
+        self._perceiver = None

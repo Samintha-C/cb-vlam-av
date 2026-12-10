@@ -218,20 +218,40 @@ def test_route_height():
     assert p.z_at(-5.0) == 0.0 and p.z_at(99.0) == 3.0   # clamped at the ends
 
 
-# --- ConceptExtractor.measure() against stand-in CARLA objects ---------------
+# --- perceive + extract against stand-in CARLA objects -----------------------
 
-def _import_extract():
-    """extract.py needs carla only for the light-state enum; stub it offline."""
+def _stub_carla():
+    """perceive.py (and extract_legacy.py) need carla only for the light-state
+    enum and Location; stub it offline."""
     try:
         import carla  # noqa: F401
     except ImportError:
         stub = types.ModuleType("carla")
         stub.TrafficLightState = types.SimpleNamespace(Red="Red", Yellow="Yellow",
-                                                       Green="Green")
+                                                       Green="Green", Off="Off")
         stub.Location = lambda x=0.0, y=0.0, z=0.0: _V(x, y, z)
         sys.modules["carla"] = stub
-    from closed_loop import extract
-    return extract
+
+
+def _import_perceive():
+    _stub_carla()
+    from closed_loop import perceive
+    return perceive
+
+
+class _Measure(object):
+    """The split path with the old extractor's interface: perceive, then extract."""
+
+    def __init__(self, world, cmap, hero, route, dt):
+        from closed_loop import extract
+        self._extract = extract
+        self.perceiver = _import_perceive().TruthPerceiver(world, cmap, hero, route, dt)
+        self.scenes = []
+
+    def measure(self, tick=0):
+        scene = self.perceiver.perceive(tick)
+        self.scenes.append(scene)
+        return self._extract.concepts_from_scene(scene, self.perceiver.path)
 
 
 class _V(object):
@@ -261,6 +281,12 @@ class _Actor(object):
     def get_acceleration(self):
         return _V()
 
+    def get_angular_velocity(self):
+        return _V(0.0, 0.0, 0.0)
+
+    def get_control(self):
+        return types.SimpleNamespace(steer=0.1, throttle=0.5, brake=0.0)
+
     def get_transform(self):
         return types.SimpleNamespace(location=self._loc, rotation=types.SimpleNamespace(yaw=0.0),
                                      get_forward_vector=lambda: _V(1.0, 0.0, 0.0))
@@ -271,7 +297,6 @@ class _Actor(object):
 
 def _measure(others, grade=0.0, ego_x=10.0, cmap=None):
     """Ego stopped at ego_x on a 100 m straight road heading east, rising at `grade`."""
-    extract = _import_extract()
     route = [types.SimpleNamespace(
         transform=types.SimpleNamespace(location=_V(float(i), 0.0, grade * i),
                                         rotation=types.SimpleNamespace(yaw=0.0)),
@@ -280,7 +305,7 @@ def _measure(others, grade=0.0, ego_x=10.0, cmap=None):
     world = types.SimpleNamespace(get_actors=lambda: _Actors([hero] + others))
     if cmap is None:
         cmap = types.SimpleNamespace(get_waypoint=lambda loc: types.SimpleNamespace(lane_width=3.5))
-    return extract.ConceptExtractor(world, cmap, hero, route, 0.05).measure()
+    return _Measure(world, cmap, hero, route, 0.05).measure()
 
 
 class _Lane(object):
@@ -300,8 +325,8 @@ class _Lane(object):
 class _Light(_Actor):
     """A light whose trigger volume spans lanes 0 and 1 at x=trigger_x."""
 
-    def __init__(self, state, trigger_x=40.0):
-        _Actor.__init__(self, 99, "traffic.traffic_light", (trigger_x, 0.0, 0.0))
+    def __init__(self, state, trigger_x=40.0, aid=99):
+        _Actor.__init__(self, aid, "traffic.traffic_light", (trigger_x, 0.0, 0.0))
         self.state = state
         # local x runs across the road: centred between lanes 0 and 1, 3.2 m each way
         self.trigger_volume = types.SimpleNamespace(location=_V(1.75, 0.0, 0.0),
@@ -329,9 +354,9 @@ def _lane_map():
 
 
 def test_light_stop_line_is_at_the_junction_edge():
-    extract = _import_extract()
+    perceive = _import_perceive()
     tl = _Light("Red")
-    wps = extract.light_stop_waypoints(tl, _lane_map())
+    wps = perceive.light_stop_waypoints(tl, _lane_map())
     # one waypoint per controlled lane, each 0.5 m short of the junction
     assert [(w.lane_id, w.transform.location.x) for w in wps] == [(0, 59.5), (1, 59.5)], \
         [(w.lane_id, w.transform.location.x) for w in wps]
@@ -370,6 +395,293 @@ def test_height_is_measured_from_the_road_not_the_ego():
                   _Actor(30, "walker.pedestrian.0001", (10.001, 0.0, 1.0 - 100.0))], grade=0.1)
     assert m["binding_kind"] == "lead_vehicle" and m["n_candidates"] == 1, m
     assert abs(m["binding_gap_m"] - (50.0 - 2.0 - 2.0)) < 1e-6
+
+
+# ---- stage 4 split: perceive -> Scene -> extract (M0) ----------------------
+
+class _Hero(_Actor):
+    """An ego that moves: pose, velocity and acceleration set per tick."""
+
+    def __init__(self):
+        _Actor.__init__(self, 1, "vehicle.lincoln.mkz", (0.0, 0.0, 0.0), half_len=2.4)
+        self.yaw = 0.0
+        self._acc = _V()
+
+    def set(self, x, y, z, yaw, speed, accel):
+        r = math.radians(yaw)
+        self._loc = _V(x, y, z)
+        self._vel = _V(speed * math.cos(r), speed * math.sin(r), 0.0)
+        self._acc = _V(accel * math.cos(r), accel * math.sin(r), 0.0)
+        self.yaw = yaw
+
+    def get_acceleration(self):
+        return self._acc
+
+    def get_transform(self):
+        r = math.radians(self.yaw)
+        return types.SimpleNamespace(
+            location=self._loc, rotation=types.SimpleNamespace(yaw=self.yaw),
+            get_forward_vector=lambda: _V(math.cos(r), math.sin(r), 0.0))
+
+
+class _StopSign(_Actor):
+    def __init__(self, aid, x, y):
+        _Actor.__init__(self, aid, "traffic.stop", (x, y, 0.0))
+        self.trigger_volume = types.SimpleNamespace(location=_V(0.0, 0.0, 0.0))
+
+    def get_transform(self):
+        loc = self._loc
+        return types.SimpleNamespace(location=loc, rotation=types.SimpleNamespace(yaw=0.0),
+                                     transform=lambda v: _V(loc.x + v.x, loc.y + v.y, loc.z + v.z))
+
+
+def _random_world(rng, n_ticks=420):
+    """A winding 160 m route with two junction stretches, random traffic, lights
+    and stop signs, and an ego that drives and stops twice. Yields once per tick
+    after moving everything; returns (world, cmap, hero, route, ticker)."""
+    grade = rng.uniform(0.0, 0.02)
+    amp = rng.uniform(0.0, 1.5)
+
+    def route_y(x):
+        return amp * math.sin(x / 20.0)
+
+    route = []
+    for i in range(161):
+        x = float(i)
+        yaw = math.degrees(math.atan2(amp / 20.0 * math.cos(x / 20.0), 1.0))
+        route.append(types.SimpleNamespace(
+            transform=types.SimpleNamespace(location=_V(x, route_y(x), grade * x),
+                                            rotation=types.SimpleNamespace(yaw=yaw)),
+            is_junction=(60.0 <= x < 75.0) or (125.0 <= x < 135.0)))
+    hero = _Hero()
+    others = []
+    aid = 100
+    for _ in range(rng.randint(8, 25)):           # vehicles, some bicycles / emergency
+        x = rng.uniform(-20.0, 160.0)
+        a = _Actor(aid, "vehicle.audi.tt",
+                   (x, route_y(x) + rng.choice([-7.0, -3.5, 0.0, 0.0, 3.5, 7.0]) + rng.normal(0, 0.6),
+                    grade * x + rng.choice([0.0, 0.0, 0.0, 8.0, -100.0])),
+                   half_len=rng.uniform(0.8, 3.0),
+                   vel=(rng.uniform(-3.0, 10.0), rng.normal(0.0, 0.5), 0.0))
+        a.attributes = {"base_type": rng.choice(["car", "car", "bicycle", "motorcycle", "truck"]),
+                        "special_type": rng.choice(["", "", "", "emergency"])}
+        others.append(a)
+        aid += 1
+    for _ in range(rng.randint(3, 12)):           # pedestrians crossing or standing
+        x = rng.uniform(0.0, 160.0)
+        side = rng.choice([-1.0, 1.0])
+        others.append(_Actor(aid, "walker.pedestrian.0001",
+                             (x, route_y(x) + side * rng.uniform(0.0, 9.0),
+                              grade * x + 1.0 + rng.choice([0.0, 0.0, -100.0])),
+                             vel=(rng.normal(0.0, 0.5), -side * rng.uniform(0.0, 2.0), 0.0)))
+        aid += 1
+    for _ in range(rng.randint(0, 4)):            # props
+        x = rng.uniform(0.0, 160.0)
+        others.append(_Actor(aid, "static.prop.trafficcone01",
+                             (x, route_y(x) + rng.uniform(-3.0, 3.0), grade * x),
+                             half_len=rng.uniform(0.2, 1.0)))
+        aid += 1
+    lights = [_Light(rng.choice(["Red", "Yellow", "Green"]), trigger_x=tx, aid=900 + k)
+              for k, tx in enumerate(sorted(rng.uniform(20.0, 150.0, size=rng.randint(1, 4))))]
+    sign_x = sorted(rng.uniform(25.0, 55.0, size=2))
+    signs = [_StopSign(950 + k, sx, 0.0) for k, sx in enumerate(sign_x)]
+    world = types.SimpleNamespace(get_actors=lambda: _Actors([hero] + others + lights + signs))
+    cmap = _lane_map()
+
+    # Ego plan: drive at a varying speed; stop for 1.5 s just before each stop sign.
+    plan = []
+    x, wait = 2.0, 0
+    stops = [sx - hero.bounding_box.extent.x - 1.0 for sx in sign_x]
+    for _ in range(n_ticks):
+        if wait > 0:
+            v, wait = 0.0, wait - 1
+        else:
+            v = 6.0 + 3.0 * math.sin(len(plan) / 15.0)
+            if stops and x + v * 0.05 >= stops[0]:
+                x, v, wait = stops.pop(0), 0.0, 30
+        x += v * 0.05
+        plan.append((x, v))
+
+    def tick(t):
+        x, v = plan[t]
+        hero.set(x, route_y(x) + 0.3 * math.sin(t / 7.0), grade * x,
+                 route[min(160, int(x))].transform.rotation.yaw + 4.0 * math.sin(t / 11.0),
+                 v, rng.normal(0.0, 1.0))
+        for a in others:
+            a._loc = _V(a._loc.x + a._vel.x * 0.05, a._loc.y + a._vel.y * 0.05, a._loc.z)
+        if t % 40 == 0:
+            for tl in lights:
+                tl.state = rng.choice(["Red", "Yellow", "Green", "Off"])
+    return world, cmap, hero, route, tick, len(plan)
+
+
+def test_split_matches_the_old_extractor_on_random_worlds():
+    _stub_carla()
+    from closed_loop import extract, extract_legacy
+    rng = np.random.RandomState(0)
+    seen = {"kind": set(), "phase": set(), "light": set(), "served": False, "adj": False}
+    for trial in range(25):
+        world, cmap, hero, route, tick, n = _random_world(rng)
+        tick(0)
+        old = extract_legacy.ConceptExtractor(world, cmap, hero, route, 0.05)
+        new = _Measure(world, cmap, hero, route, 0.05)
+        for t in range(n):
+            tick(t)
+            a, b = new.measure(t), old.measure()
+            diff = extract.raw_diff(a, b)
+            assert not diff, (trial, t, {k: (a.get(k), b.get(k)) for k in diff})
+            seen["kind"].add(a["binding_kind"])
+            seen["phase"].add(a["junction_phase"])
+            seen["light"].add(a["light_state"])
+            seen["served"] |= any(s.stopped_for for s in new.scenes[-1].stop_signs)
+            seen["adj"] |= any(a[k] is not None for k in a if k.startswith("adj_"))
+    # the random worlds reach every branch the concepts have
+    assert seen["kind"] == {"none", "lead_vehicle", "vru", "static_obstacle", "red_light",
+                            "stop_sign"}, seen
+    assert seen["phase"] == {"none", "approaching", "inside", "exiting"}, seen
+    assert {"red", "yellow", "green", "none"} <= seen["light"], seen
+    assert seen["served"] and seen["adj"], seen
+
+
+def test_scene_log_round_trip_reproduces_the_concepts():
+    import shutil
+    import tempfile
+    _stub_carla()
+    from closed_loop import extract, scene as scene_mod
+    world, cmap, hero, route, tick, n = _random_world(np.random.RandomState(7), n_ticks=120)
+    tick(0)
+    m = _Measure(world, cmap, hero, route, 0.05)
+    live = []
+    for t in range(n):
+        tick(t)
+        live.append(m.measure(t))
+    tmp = tempfile.mkdtemp()
+    try:
+        path = os.path.join(tmp, "scenes_test.jsonl")
+        log = scene_mod.SceneLog(path, m.perceiver.route)
+        for sc in m.scenes:
+            log.write(sc)
+        log.close()
+        with open(path, "a") as f:
+            f.write('{"kind": "scene", "tick": 9')        # a run killed mid-line
+        r, scenes = scene_mod.read_scene_log(path)
+        assert len(scenes) == n and r.xy == m.perceiver.route.xy
+        assert scenes[5] == m.scenes[5]
+        p = r.path()
+        for sc, raw in zip(scenes, live):
+            assert not extract.raw_diff(extract.concepts_from_scene(sc, p), raw)
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_scene_history():
+    _stub_carla()
+    world, cmap, hero, route, tick, n = _random_world(np.random.RandomState(3))
+    tick(0)
+    m = _Measure(world, cmap, hero, route, 0.05)
+    since = []
+    for t in range(n):
+        tick(t)
+        m.measure(t)
+        since.append(m.scenes[-1].history.since_junction_m)
+    h0, h10, hn = (m.scenes[k].history.samples for k in (0, 10, -1))
+    assert h0 == [] and len(h10) == 2 and len(hn) == 15
+    ages = [round(s[0], 6) for s in hn]
+    assert ages == [round(0.2 * k, 6) for k in range(1, 16)], ages
+    # the sample 0.2 s back is the ego of 4 ticks ago
+    assert hn[0][1:3] == [m.scenes[-5].ego.x, m.scenes[-5].ego.y]
+    # None until the route reaches a junction, then 0 inside it, then growing
+    first = next(k for k, v in enumerate(since) if v is not None)
+    assert all(v is None for v in since[:first]) and since[first] == 0.0
+    assert route[m.scenes[first].route_index].is_junction
+
+
+def test_check_scene_log_script_replays_a_run():
+    """scripts/check_scene_log.py on a fake label run written the way the agent writes it."""
+    import csv
+    import json
+    import shutil
+    import tempfile
+    _stub_carla()
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+    import check_scene_log
+    from closed_loop import scene as scene_mod
+    world, cmap, hero, route, tick, n = _random_world(np.random.RandomState(11), n_ticks=80)
+    tick(0)
+    m = _Measure(world, cmap, hero, route, 0.05)
+    tmp = tempfile.mkdtemp()
+    try:
+        d = os.path.join(tmp, "run", "24211", "pdm_label")
+        os.makedirs(d)
+        log = scene_mod.SceneLog(os.path.join(d, "scenes_x.jsonl"), m.perceiver.route)
+        with open(os.path.join(d, "ticks_x.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["tick", "raw_json"])
+            for t in range(n):
+                tick(t)
+                raw = m.measure(t)
+                log.write(m.scenes[-1])
+                w.writerow([t, json.dumps(raw, default=str)])
+        log.close()
+        with open(os.path.join(d, "scene_check_x.json"), "w") as f:
+            json.dump({"ticks": n, "mismatched_ticks": 0, "errors": 0,
+                       "mismatches_by_key": {}}, f)
+        r = check_scene_log.check_route(d, ref_dir=d)
+        assert r["replay"] == {"scenes": n, "missing": 0, "extra": 0, "duplicate": 0,
+                               "mismatched": 0, "by_key": {}}, r
+        assert r["reference"]["identical"] == n, r
+        # the route only passes once the evaluator's exit code says it finished
+        assert r["exit_code"] is None and not check_scene_log.route_ok(r)
+        with open(os.path.join(d, "exit_code"), "w") as f:
+            f.write("0\n")
+        assert check_scene_log.route_ok(check_scene_log.check_route(d))
+        # an expected route with no folder fails
+        r = check_scene_log.check_route(os.path.join(tmp, "run", "99999", "pdm_label"))
+        assert r["status"] == "no route folder" and not check_scene_log.route_ok(r)
+        # a Scene with no CSV row (a run cut between the two writes) is caught
+        with open(os.path.join(d, "scenes_x.jsonl"), "a") as f:
+            f.write(scene_mod.dumps(m.scenes[-1]).replace('"tick":{}'.format(n - 1),
+                                                         '"tick":{}'.format(n)) + "\n")
+        r = check_scene_log.check_route(d)
+        assert r["replay"]["extra"] == 1, r
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_scene_object_fields():
+    """Lane, junction, tracking and (sim-only) control fields of logged objects."""
+    _stub_carla()
+    walker = _Actor(30, "walker.pedestrian.0001", (20.0, 3.0, 1.0), vel=(0.0, -1.0, 0.0))
+    car = _Actor(31, "vehicle.audi.tt", (65.0, 0.0, 0.0))        # past the junction edge
+    m = _Measure(types.SimpleNamespace(get_actors=lambda: _Actors([_Actor(1, "vehicle.lincoln.mkz",
+                                                                          (10.0, 0.0, 0.0)),
+                                                                   walker, car])),
+                 _lane_map(),
+                 _Actor(1, "vehicle.lincoln.mkz", (10.0, 0.0, 0.0)),
+                 [types.SimpleNamespace(
+                     transform=types.SimpleNamespace(location=_V(float(i), 0.0, 0.0),
+                                                     rotation=types.SimpleNamespace(yaw=0.0)),
+                     is_junction=False) for i in range(101)], 0.05)
+    m.measure()
+    sc = m.scenes[-1]
+    objs = {o.id: o for o in sc.objects}
+    assert set(objs) == {30, 31}, objs                      # the hero is not an object
+    assert objs[31].control == [0.1, 0.5, 0.0] and objs[30].control is None
+    assert objs[31].in_junction is True and objs[30].in_junction is False
+    assert (objs[30].road_id, objs[30].lane_id) == (1, 1) and abs(objs[30].lane_dist_m - math.hypot(0.5, 1.0)) < 1e-9   # 0.5 m off centre, 1 m up
+    assert objs[30].role == "pedestrian" and objs[31].role == "vehicle"
+    assert (sc.ego.road_id, sc.ego.lane_id, sc.ego.in_junction) == (1, 0, False)
+
+
+def test_role_table():
+    from closed_loop.scene import role_of
+    assert role_of("walker.pedestrian.0012") == "pedestrian"
+    assert role_of("static.prop.constructioncone") == "static_obstacle"
+    assert role_of("vehicle.diamondback.century", "bicycle") == "cyclist"
+    assert role_of("vehicle.dodge.charger_police_2020", "car", "emergency") == "emergency_vehicle"
+    assert role_of("vehicle.yamaha.yzf", "motorcycle") == "vehicle"
+    assert role_of("vehicle.audi.tt") == "vehicle"
+    assert role_of("traffic.stop") == "unknown"
 
 
 # ---- stage 3 labels (pdm_label_agent.py, labels.py) ------------------------
@@ -522,13 +834,13 @@ def test_speed_limit_from_pdm_for_old_logs_only():
 
 
 def test_route_speed_limits_carry_forward_like_pdm_lite():
-    extract = _import_extract()
+    perceive = _import_perceive()
     # a straight route along x; the map says 50 before x=12 and 80 from there
     route = np.array([(float(x), 0.0, 0.0) for x in range(31)])
     S = route[:, 0].copy()
     locs = np.array([(float(x), 0.0, 0.0) for x in range(31)])
     lim = np.where(locs[:, 0] < 12.0, 50.0, 80.0)
-    out = extract.route_speed_limits(route, S, locs, lim, spacing_m=5.0)
+    out = perceive.route_speed_limits(route, S, locs, lim, spacing_m=5.0)
     # looked up at 0, 5, 10, 15, ...: the 50 from x=10 is carried to x=14
     assert list(out[10:16]) == [50.0] * 5 + [80.0], out
     assert out[0] == 50.0 and out[-1] == 80.0

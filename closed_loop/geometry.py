@@ -43,10 +43,14 @@ class RoutePath(object):
         self.i = lo + int(np.argmin(d))
         return self.i
 
-    def window(self, length_m, back=3):
-        """Index range [i0, i1] covering `back` points behind to length_m ahead."""
-        i0 = max(0, self.i - back)
-        i1 = int(np.searchsorted(self.S, self.S[self.i] + length_m, side="right"))
+    def window(self, length_m, back=3, i=None):
+        """Index range [i0, i1] covering `back` points behind to length_m ahead.
+
+        Around route point i, or the last located one if i is None.
+        """
+        i = self.i if i is None else i
+        i0 = max(0, i - back)
+        i1 = int(np.searchsorted(self.S, self.S[i] + length_m, side="right"))
         return i0, min(self.n - 1, max(i1, i0 + 1))
 
     def project(self, q, i0, i1):

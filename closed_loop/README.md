@@ -28,7 +28,8 @@ initial weights. This folder restarts in closed loop with:
 Every tick:
 
 ```
-CARLA state -> extract.py -> raw measurements -> schema.discretize -> 15 concepts
+CARLA state -> perceive.py -> Scene -> extract.py -> raw measurements
+-> schema.discretize -> 15 concepts
 -> interventions (off unless configured) -> head.speed_head -> target speed
 -> BasicAgent's local planner (route following + PID) -> steer, throttle, brake
 ```
@@ -78,11 +79,15 @@ CARLA state -> extract.py -> raw measurements -> schema.discretize -> 15 concept
 | `train_head.py` | trains the four variants with route-fold cross-validation and runs concept-edit checks (`python -m closed_loop.train_head <dataset> <out>`) |
 | `interventions.py` | edits and the one-shot override schedule |
 | `geometry.py` | route projection (numpy only) |
-| `extract.py` | concept measurements from the CARLA API |
+| `scene.py` | the Scene: ego state and history, objects, lights, stop signs, map facts for one tick; its JSONL log (stage 4) |
+| `perceive.py` | `TruthPerceiver`: a Scene from CARLA's ground truth, every tick (rung R1) |
+| `extract.py` | the 15 concepts' raw measurements from a Scene (`concepts_from_scene`); no CARLA |
+| `extract_legacy.py` | the pre-split extractor, frozen; only the M0 label rerun's split check uses it |
 | `concept_rule_agent.py` | the Leaderboard agent; per-tick CSV log |
 | `run_b2d.py` | Bench2Drive's evaluator, connecting to an already-running server instead of launching one |
 | `configs/*.json` | one per run: the agent (`concept`, `pdm_lite` or `pdm_label`) and any intervention |
 | `scripts/run_routes.sh` | what the cluster jobs run: routes × runs on the harness |
+| `scripts/check_scene_log.py` | after a label run: the live split check, an offline replay of every logged Scene against the CSV, Scene log sizes |
 | `scripts/summarize_runs.py` | per route and run: scores, concept coverage, override effect, the paired comparison with the baseline, PDM-Lite's published result |
 | `tests/test_offline.py` | CARLA-free checks (`python closed_loop/tests/test_offline.py`) |
 
@@ -188,7 +193,7 @@ on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
      CARLA's default 30. It now comes from PDM-Lite's per-map files
      (`team_code/speed_limits/<Town>_speed_limits.npy`, 50 / 80 / 100 here,
      120 in Town12/13) with PDM-Lite's 5 m carry-forward
-     (`extract.route_speed_limits`); classes are now 50 / 80 / 100 / 120 and
+     (`route_speed_limits`, now in `perceive.py`); classes are now 50 / 80 / 100 / 120 and
      the rule head cruises at PDM-Lite's 0.72 x limit. Older logs are
      relabelled from PDM-Lite's logged limit (`labels.derive`).
    - Bypass labels follow how PDM-Lite bypasses: it shifts its route at once
@@ -203,5 +208,20 @@ on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
    targets 51 vs 54 km/h). A Codex adversarial review (2026-12-09) found the
    first results averaged folds instead of ticks and misnamed a lateral
    metric; both fixed.
-4. Camera concept predictor.
+4. Realistic concept extraction (draft design: [STAGE4_DESIGN.md](STAGE4_DESIGN.md)).
+   Concepts computed from what a car could have (sensors, navigation, an SD
+   map) instead of sim truth and PDM-Lite internals. Experiment E1 first
+   tests whether the small named taxonomy limits the head, against richer
+   object-level features, a random-feature control and a ~400-attribute
+   bank; then a ladder of perception rungs, from visible truth to learned
+   camera and lidar perception.
+
+   M0 (2026-12-10), built and tested offline, not yet run on the cluster:
+   extraction now goes CARLA -> `perceive.TruthPerceiver` -> Scene ->
+   `extract.concepts_from_scene`. The label agent logs every tick's Scene
+   (`scenes_<route>.jsonl`). For the rerun it also computes the concepts
+   with the frozen old extractor and records any difference
+   (`scene_check_<route>.json`); the CSV keeps the old extractor's values.
+   Job: `naut/closed-loop-labels-scenes.yaml`; afterwards run
+   `scripts/check_scene_log.py` on the copied run.
 5. VLA backbone.
