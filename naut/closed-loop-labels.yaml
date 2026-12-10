@@ -1,0 +1,112 @@
+# Closed-loop stage 3, step 1: labels for the learned concept head.
+#
+# PDM-Lite drives every Bench2Drive route the server image can load, unchanged,
+# while closed_loop/pdm_label_agent.py logs one row per tick: our extractor's
+# concepts and raw measurements next to PDM-Lite's target speed, the object it
+# slowed for, its hazard flags, route shifts, lane changes and scenario state.
+# closed_loop/labels.py turns those rows into the expert concepts and the head's
+# targets offline. Same pod as naut/closed-loop-pdm-lite.yaml.
+#
+# Routes: all 44 of bench2drive220.xml in Town01-05 and Town10HD, the towns in
+# carlasim/carla:0.9.15 (server_maps.txt of the 2026-12-09 runs). Town06/07/11
+# need CARLA's AdditionalMaps package, Town12/13/15 the separate large-map
+# downloads; together they hold the other 176 routes. Ordered by town to keep
+# map reloads down. 24 of B2D's scenario types, among them every two-way
+# obstacle type (PDM-Lite waits for the oncoming lane: target_lane_free).
+#
+# Sizing (requests == limits), from the 2026-12-09 PDM-Lite job (14 runs over
+# three towns, 22 min): peak server 3.0 GiB of 10, client 0.3 GiB of 2. Kept,
+# since six towns load here. About 2 min per route, so ~1.5 h; the deadline
+# allows 6 h.
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-labels
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-labels
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 21600
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-labels
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      initContainers:
+        - name: carla-server
+          image: carlasim/carla:0.9.15
+          restartPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /home/carla
+              echo "=== $(date -u +%FT%TZ) CarlaUE4.sh -nullrhi (no rendering, no GPU) ===" | tee -a /shared/server.log
+              ./CarlaUE4.sh -nullrhi -nosound -carla-rpc-port=2000 2>&1 | tee -a /shared/server.log
+          resources:
+            requests:
+              cpu: "2"
+              memory: "10Gi"
+            limits:
+              cpu: "2"
+              memory: "10Gi"
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      containers:
+        - name: client
+          image: python:3.7.17-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              # libglib2.0-0: PDM-Lite imports cv2 (via transfuser_utils), and even the
+              # headless OpenCV wheel links libgthread-2.0, which python:3.7-slim lacks.
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates libglib2.0-0
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              exec bash /tmp/cb-vlam-av/closed_loop/scripts/run_routes.sh
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: ROUTE_IDS
+              value: "24841 24211 24781 28035 24784 24224 24294 28048 24816 25854 25896 26393 26435 26456 24206 26950 26990 27515 25378 27494 24785 24795 28087 28093 26406 25300 25951 26944 27529 28099 28111 25857 25381 25955 25318 24759 26956 26966 26396 27506 24240 24340 24330 28154"
+            - name: RUNS
+              value: "pdm_label"
+            - name: OUT_ROOT
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels
+            - name: SERVER_WAIT_S
+              value: "900"
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol
+        - name: shared
+          emptyDir:
+            sizeLimit: 5Gi

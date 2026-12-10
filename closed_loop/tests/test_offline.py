@@ -243,9 +243,10 @@ class _Actors(list):
 
 
 class _Actor(object):
-    def __init__(self, aid, type_id, xyz, half_len=2.0):
+    def __init__(self, aid, type_id, xyz, half_len=2.0, vel=(0.0, 0.0, 0.0)):
         self.id, self.type_id = aid, type_id
         self._loc = _V(*xyz)
+        self._vel = _V(*vel)
         self.bounding_box = types.SimpleNamespace(extent=_V(half_len, 1.0, 0.8))
         self.attributes = {}
 
@@ -253,7 +254,7 @@ class _Actor(object):
         return self._loc
 
     def get_velocity(self):
-        return _V()
+        return self._vel
 
     def get_acceleration(self):
         return _V()
@@ -305,6 +306,125 @@ def test_height_is_measured_from_the_road_not_the_ego():
                   _Actor(30, "walker.pedestrian.0001", (10.001, 0.0, 1.0 - 100.0))], grade=0.1)
     assert m["binding_kind"] == "lead_vehicle" and m["n_candidates"] == 1, m
     assert abs(m["binding_gap_m"] - (50.0 - 2.0 - 2.0)) < 1e-6
+
+
+# ---- stage 3 labels (pdm_label_agent.py, labels.py) ------------------------
+def test_adjacent_lane_gaps():
+    # ego at x=10 heading east; CARLA's +y is the driver's right
+    m = _measure([_Actor(40, "vehicle.audi.tt", (25.0, -3.5, 0.0)),            # left, ahead
+                  _Actor(41, "vehicle.audi.tt", (0.0, -3.5, 0.0), vel=(6.0, 0, 0)),  # left, behind
+                  _Actor(42, "vehicle.audi.tt", (11.0, 3.5, 0.0)),            # right, alongside
+                  _Actor(43, "vehicle.audi.tt", (30.0, 7.5, 0.0))])           # two lanes over
+    assert abs(m["adj_left_ahead_m"] - (15.0 - 4.0)) < 1e-6, m
+    assert abs(m["adj_left_behind_m"] - (10.0 - 4.0)) < 1e-6, m
+    assert abs(m["adj_left_behind_closing_mps"] - 6.0) < 1e-6, m
+    assert m["adj_right_ahead_m"] == 0.0 and m["adj_right_behind_m"] == 0.0, m
+    # none of them is in the ego lane
+    assert m["binding_kind"] == "none" and m["n_candidates"] == 0, m
+    m = _measure([])
+    assert all(m[k] is None for k in m if k.startswith("adj_")), m
+
+
+def test_route_shift_sign_and_lane_change_scan():
+    from closed_loop import labels
+    orig = np.array([[float(i), 0.0, 0.0] for i in range(50)])
+    right = orig + np.array([0.0, 1.5, 0.0])        # +y: the driver's right heading east
+    assert abs(labels.route_shift_m(right, orig, 10) - 1.5) < 1e-9
+    assert abs(labels.route_shift_m(orig - [0.0, 1.5, 0.0], orig, 10) + 1.5) < 1e-9
+    assert labels.route_shift_m(orig, orig, 10, 100) == 0.0      # clamped at the end
+    opt = types.SimpleNamespace
+    cmds = [opt(value=4)] * 20 + [opt(value=6)] * 5 + [opt(value=5)] * 5
+    assert labels.lane_change_ahead(cmds, 0, 30, 5, 6) == ("right", 20)
+    assert labels.lane_change_ahead(cmds, 0, 20, 5, 6) == ("none", None)
+    assert labels.lane_change_ahead(cmds, 26, 10, 5, 6) == ("left", 0)
+
+
+def test_speed_classes():
+    from closed_loop import labels
+    assert labels.speed_class(0.0) == 0 and labels.speed_class(0.99) == 0
+    assert labels.speed_class(1.0) == 1
+    # PDM-Lite's cruise speeds land in distinct classes
+    cruise = [labels.speed_class(0.72 * v) for v in (30, 40, 60, 90)]
+    assert len(set(cruise)) == 4, cruise
+
+
+def _pdm(**kw):
+    p = {"target_speed_mps": 6.0, "brake": "0", "lane_change_dir": "none",
+         "lane_change_dist_m": "", "shift_now_m": "0", "shift_ahead_m": "0",
+         "scen_type": "", "scen_dist_m": "", "scen_direction": "", "scen_path_clear": "",
+         "last_obstacle": "", "vehicle_hazard": "0", "reduced_type": "", "reduced_dist_m": ""}
+    p.update(kw)
+    return p
+
+
+def _concepts(raw, expert):
+    r = dict(raw)
+    r.update(expert)
+    return schema.discretize(r)
+
+
+def test_two_way_bypass_labels_situation_not_action():
+    from closed_loop import labels
+    raw = _raw()
+    # waiting behind a parked car (obstacle on the right) for the oncoming lane
+    exp, tgt, notes = labels.derive(raw, _pdm(
+        scen_type="ParkedObstacleTwoWays", scen_dist_m="18", scen_direction="right",
+        scen_path_clear="0", target_speed_mps="0.5", last_obstacle="ParkedObstacleTwoWays"))
+    assert exp["bypass_required"] and exp["lane_change_required"] == "left", exp
+    assert exp["target_lane_free"] is False and notes["target_lane_free"] == "pdm_path_clear"
+    assert tgt["lateral_action"] == "keep" and tgt["speed_class"] == 1, tgt
+    c = _concepts(raw, exp)
+    assert c["target_lane_free"] is False and c["bypass_required"] is True
+    # the lane clears and PDM-Lite has shifted its route left
+    exp, tgt, _ = labels.derive(raw, _pdm(
+        scen_type="ParkedObstacleTwoWays", scen_dist_m="12", scen_direction="right",
+        scen_path_clear="1", shift_ahead_m="-3.2", last_obstacle="ParkedObstacleTwoWays",
+        target_speed_mps=str(50 / 3.6)))
+    assert exp["target_lane_free"] is True and tgt["lateral_action"] == "shift_left", (exp, tgt)
+    # past the obstacle, the scenario has left PDM-Lite's list but the route is still shifted
+    exp, tgt, _ = labels.derive(raw, _pdm(shift_now_m="-3.0", last_obstacle="ParkedObstacleTwoWays"))
+    assert exp["bypass_required"] and exp["lane_change_required"] == "left"
+    assert tgt["lateral_action"] == "shift_left"
+    # an emergency-vehicle shift is an action with no bypass behind it
+    exp, tgt, _ = labels.derive(raw, _pdm(shift_now_m="2.0", last_obstacle=""))
+    assert not exp["bypass_required"] and exp["lane_change_required"] == "none"
+    assert tgt["lateral_action"] == "shift_right"
+
+
+def test_route_lane_change_uses_adjacent_gaps():
+    from closed_loop import labels
+    busy = _raw(adj_left_ahead_m=2.0)
+    exp, tgt, notes = labels.derive(busy, _pdm(lane_change_dir="left", lane_change_dist_m="25"))
+    assert exp["lane_change_required"] == "left" and exp["target_lane_free"] is False
+    assert notes["target_lane_free"] == "adjacent_gaps" and tgt["lateral_action"] == "keep"
+    _concepts(busy, exp)
+    # a fast car 8 m behind is not a free lane either; a slow one is
+    assert labels.derive(_raw(adj_left_behind_m=8.0, adj_left_behind_closing_mps=5.0),
+                         _pdm(lane_change_dir="left", lane_change_dist_m="3"))[0]["target_lane_free"] is False
+    exp, tgt, _ = labels.derive(_raw(adj_left_behind_m=8.0, adj_left_behind_closing_mps=1.0),
+                                _pdm(lane_change_dir="left", lane_change_dist_m="3"))
+    assert exp["target_lane_free"] is True and tgt["lateral_action"] == "change_left"
+    # beyond the lookahead it is not required yet
+    exp, _, _ = labels.derive(_raw(), _pdm(lane_change_dir="right", lane_change_dist_m="55"))
+    assert exp["lane_change_required"] == "none" and exp["target_lane_free"] is None
+    _concepts(_raw(), exp)
+
+
+def test_junction_yield_and_brake():
+    from closed_loop import labels
+    raw = _raw(junction_phase="approaching", ego_speed_mps=4.0)
+    exp, tgt, notes = labels.derive(raw, _pdm(
+        vehicle_hazard="1", reduced_type="vehicle.tesla.model3", reduced_dist_m="12.5",
+        brake="1", target_speed_mps="5.0"))
+    assert exp["binding_kind"] == "junction_yield" and exp["binding_gap_m"] == 10.0, exp
+    assert tgt["target_speed_kmh"] == 0.0 and tgt["speed_class"] == 0
+    c = _concepts(raw, exp)
+    assert c["binding_constraint"] == "junction_yield" and c["gap_to_binding_object"] == 3
+    assert c["time_to_conflict"] is not None
+    # the same hazard on open road is not a junction yield
+    exp, _, _ = labels.derive(_raw(), _pdm(vehicle_hazard="1", reduced_type="vehicle.tesla.model3",
+                                           reduced_dist_m="12.5"))
+    assert "binding_kind" not in exp
 
 
 if __name__ == "__main__":

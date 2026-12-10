@@ -71,12 +71,14 @@ CARLA state -> extract.py -> raw measurements -> schema.discretize -> 15 concept
 |---|---|
 | `schema.py` | concepts, encoding, `discretize`, `encode`, `labels` |
 | `head.py` | rule speed head |
+| `pdm_label_agent.py` | PDM-Lite, unchanged, logging our concepts next to its decisions every tick (stage 3 labels) |
+| `labels.py` | derives the PDM-only concepts and the learned head's targets (speed class, lateral action) from a label log, offline |
 | `interventions.py` | edits and the one-shot override schedule |
 | `geometry.py` | route projection (numpy only) |
 | `extract.py` | concept measurements from the CARLA API |
 | `concept_rule_agent.py` | the Leaderboard agent; per-tick CSV log |
 | `run_b2d.py` | Bench2Drive's evaluator, connecting to an already-running server instead of launching one |
-| `configs/*.json` | one per run: the agent (`concept` or `pdm_lite`) and any intervention |
+| `configs/*.json` | one per run: the agent (`concept`, `pdm_lite` or `pdm_label`) and any intervention |
 | `scripts/run_routes.sh` | what the cluster jobs run: routes × runs on the harness |
 | `scripts/summarize_runs.py` | per route and run: scores, concept coverage, override effect, the paired comparison with the baseline, PDM-Lite's published result |
 | `tests/test_offline.py` | CARLA-free checks (`python closed_loop/tests/test_offline.py`) |
@@ -107,6 +109,10 @@ before applying.
   parked obstacle, unsignalized left turn, red-light runner, emergency vehicle).
   It checks that PDM-Lite reproduces its published scores here, and shows what
   the concept agent misses with three concepts held fixed.
+- **`naut/closed-loop-labels.yaml`:** PDM-Lite with the label log
+  (`pdm_label`) on all 44 Bench2Drive routes in the towns the server image has
+  (Town01-05, Town10HD). Town06/07/11 need CARLA's AdditionalMaps package and
+  Town12/13/15 the large-map downloads; they hold the other 176 routes.
 - **Outputs** go to `/sc-rwx-vol/cbvlam/closed_loop/<job>/<timestamp>/`:
   - `summary.txt`, `server_maps.txt` (which towns the server image has);
   - per route and run (`<route>/<run>/`): `results.json`, `record/`, and for
@@ -126,9 +132,15 @@ on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
 ## Next stages
 1. Reference agent: PDM-Lite on the same harness (ran 2026-12-09; reproduces its
    published scores).
-2. Instrument PDM-Lite for concept labels, including the three held fixed here.
-3. Ground-truth-concept agent with a learned head (small MLP over speed
-   classes). This tests whether the vocabulary is complete and whether edits
+2. Instrument PDM-Lite for concept labels, including the three held fixed here
+   (written 2026-12-09: `pdm_label_agent.py`, `labels.py`,
+   `naut/closed-loop-labels.yaml`; not yet run).
+3. Ground-truth-concept agent with a learned head. Design (2026-12-09): it
+   predicts a target-speed class and a lateral action (keep, change lane
+   left/right, shift left/right around an obstacle) from the 53 slots;
+   linear and small-MLP heads, each with and without measured ego speed;
+   behaviour cloning on PDM-Lite's drives first, DAgger only if closed loop
+   drifts. This tests whether the vocabulary is complete and whether edits
    steer.
 4. Camera concept predictor.
 5. VLA backbone.

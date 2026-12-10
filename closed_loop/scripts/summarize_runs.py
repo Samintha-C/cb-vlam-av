@@ -4,7 +4,7 @@ Usage: python summarize_runs.py <run_dir> [--reference <dir or json>]
 
 Layout: <run_dir>/<route>/<run>/ (or, for runs before 2026-12-09,
 <run_dir>/<run>/). A run directory holds results.json and, for the concept
-agent, ticks_*.csv.
+concept agent and the PDM-Lite label agent, ticks_*.csv.
 
 For each route it prints, per run, the Leaderboard status, scores and
 infractions; how the concepts and head branches were distributed over the ticks;
@@ -133,9 +133,18 @@ def summarize_ticks(path, rows):
         c = collections.Counter(r.get(col, "?") for r in rows)
         return ", ".join("{} {:.0%}".format(k, v / float(len(rows))) for k, v in c.most_common())
 
-    for col in ["head_branch", "binding_constraint", "light_state_ego_lane",
-                "gap_to_binding_object", "junction_phase", "vru_in_conflict_zone",
-                "stop_sign_pending", "speed_limit_class"]:
+    cols = ["head_branch", "binding_constraint", "light_state_ego_lane",
+            "gap_to_binding_object", "junction_phase", "vru_in_conflict_zone",
+            "stop_sign_pending", "speed_limit_class"]
+    if "pdm_target_speed_mps" in rows[0]:
+        # label run (pdm_label_agent.py): what PDM-Lite reacted to, next to our concepts
+        for r in rows:
+            r["pdm_reduced_kind"] = (r.get("pdm_reduced_type") or "none").split(".")[0]
+            r["pdm_target_kmh_10"] = "0 (brake)" if r.get("pdm_brake") == "1" else \
+                "{:.0f}".format(10 * ((_float(r.get("pdm_target_speed_mps")) or 0.0) * 0.36 // 1))
+        cols = ["pdm_target_kmh_10", "pdm_reduced_kind", "pdm_vehicle_hazard",
+                "pdm_lane_change_dir", "pdm_changed_route", "pdm_scen_type"] + cols[1:]
+    for col in cols:
         print("    {:<22} {}".format(col, share(col)))
 
 

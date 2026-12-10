@@ -1,0 +1,4 @@
+{
+  "agent": "pdm_label",
+  "description": "Label collection for the learned concept head: PDM-Lite drives unchanged; closed_loop/pdm_label_agent.py logs our extractor's concepts and raw measurements next to PDM-Lite's target speed, the object it slowed for, its hazard flags, route shifts, lane changes and scenario state, one row per tick. closed_loop/labels.py derives the expert concepts and targets offline."
+}

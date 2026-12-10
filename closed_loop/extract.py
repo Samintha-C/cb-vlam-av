@@ -7,7 +7,9 @@ the concepts don't depend on how the controller pops waypoints.
 
 Held fixed in the smoke test (need PDM-Lite's decision logic):
 lane_change_required, target_lane_free, bypass_required, and the
-junction_yield value of binding_constraint.
+junction_yield value of binding_constraint. labels.py derives them from an
+instrumented PDM-Lite run (pdm_label_agent.py), partly from the adjacent-lane
+gaps measured here (adj_*), which nothing in the concept agent reads.
 
 Known simplifications:
 - every vehicle in the ego lane corridor is a lead_vehicle (parked or crossing
@@ -41,6 +43,8 @@ JUNCTION_EXIT_M = 10.0
 YELLOW_DECEL_MPS2 = 3.0     # a yellow binds only if stoppable at this decel
 VRU_ENTRY_HORIZON_S = 2.0
 STOPPED_MPS = 0.1           # ScenarioRunner's stop-sign speed threshold
+ADJ_AHEAD_M = 30.0          # adjacent-lane window along the route, for
+ADJ_BEHIND_M = 30.0         # target_lane_free (labels.py)
 LEVEL_TOL_M = 4.0           # max height off the route's road surface. Walker
                             # origins sit ~1 m up; hidden actors are 50-500 m
                             # down; overpasses clear by more than 5 m
@@ -98,6 +102,33 @@ class ConceptExtractor(object):
         """True if height z is off the route's road surface at `along` (relative)."""
         return abs(z - self.path.z_at(along + ego_along)) > LEVEL_TOL_M
 
+    def _adjacent(self, a, loc, ib, i1, ego_along, lane_width, ego_speed, adj):
+        """Nearest vehicle ahead of / behind the ego in each lane beside the route.
+
+        Gaps are bumper to bumper along the route (0 when alongside); the
+        closing speed is the vehicle behind's speed along the route minus the
+        ego's. Updates adj in place.
+        """
+        lat, signed, along, u = self._rel(_xy(loc), ib, i1, ego_along)
+        if not (0.5 * lane_width + 0.3 < lat <= 1.5 * lane_width + 0.5):
+            return
+        if not (-ADJ_BEHIND_M <= along <= ADJ_AHEAD_M) or self._off_level(loc.z, along, ego_along):
+            return
+        side = "right" if signed > 0 else "left"
+        reach = self._half_len + a.bounding_box.extent.x
+        if along >= 0.0:
+            gap = max(0.0, along - reach)
+            k = "adj_{}_ahead_m".format(side)
+            if adj[k] is None or gap < adj[k]:
+                adj[k] = gap
+        if along <= 0.0 or along < reach:
+            gap = max(0.0, -along - reach)
+            k = "adj_{}_behind_m".format(side)
+            if adj[k] is None or gap < adj[k]:
+                v = a.get_velocity()
+                adj[k] = gap
+                adj["adj_{}_behind_closing_mps".format(side)] = v.x * u[0] + v.y * u[1] - ego_speed
+
     def measure(self, lane_width=None):
         hero = self._hero
         tf = hero.get_transform()
@@ -124,6 +155,10 @@ class ConceptExtractor(object):
         lateral = float((ego - path.xy[i]) @ right)
         heading = wrap180(tf.rotation.yaw - path.yaw[i])
 
+        ib = int(np.searchsorted(path.S, path.S[i] - ADJ_BEHIND_M - 5.0))
+        adj = {"adj_{}_{}".format(side, k): None for side in ("left", "right")
+               for k in ("ahead_m", "behind_m", "behind_closing_mps")}
+
         cands = []
         lead_gap, lead_closing = None, None
         vru = False
@@ -138,6 +173,7 @@ class ConceptExtractor(object):
             loc = a.get_location()
             if not near(loc, LOOKAHEAD_M + 10.0):
                 continue
+            self._adjacent(a, loc, ib, i1, ego_along, lane_width, speed, adj)
             lat, _, along, u = self._rel(_xy(loc), i0, i1, ego_along)
             if along <= 0.0 or along > LOOKAHEAD_M:
                 continue
@@ -263,6 +299,7 @@ class ConceptExtractor(object):
             "lead_gap_m": lead_gap, "lead_closing_mps": lead_closing,
             "junction_phase": phase,
             "speed_limit_kmh": hero.get_speed_limit(),
+            **adj,
             # fixed until PDM-Lite labels exist
             "lane_change_required": "none", "target_lane_free": None,
             "bypass_required": False,

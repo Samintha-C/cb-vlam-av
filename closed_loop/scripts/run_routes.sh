@@ -9,6 +9,8 @@
 #   "concept"  (default) closed_loop/concept_rule_agent.py
 #   "pdm_lite" PDM-Lite, the privileged rule-based expert (team_code/autopilot.py
 #              in the harness below)
+#   "pdm_label" PDM-Lite driving, plus a per-tick log of our concepts and its
+#              decisions (closed_loop/pdm_label_agent.py), for the learned head
 #
 # Harness: Bench2Drive as forked in carla_garage (autonomousvision/carla_garage,
 # branch leaderboard_2, folder Bench2Drive/). It is upstream Bench2Drive plus the
@@ -19,7 +21,7 @@
 # Writes to $OUT_ROOT/<timestamp>/:
 #   client.log  server.log  server_maps.txt  pip_freeze.txt  summary.txt
 #   <route>/<run>/results.json   Leaderboard scores and infractions
-#   <route>/<run>/ticks_*.csv    concept agent only: one row per tick
+#   <route>/<run>/ticks_*.csv    concept and pdm_label agents: one row per tick
 #   <route>/<run>/record/*.log   CARLA recorder file (replayable on a GPU node)
 set -eo pipefail
 
@@ -67,7 +69,7 @@ for RUN in $RUNS; do
   a=$(agent_of "$RUN")
   case "$a" in
     concept) ;;
-    pdm_lite) NEED_PDM_LITE=1 ;;
+    pdm_lite|pdm_label) NEED_PDM_LITE=1 ;;
     *) echo "unknown agent '$a' in configs/$RUN.json"; exit 2 ;;
   esac
 done
@@ -126,6 +128,7 @@ print("imports ok: carla client {}, {} concepts in {} slots".format(
 EOF
 if [ "$NEED_PDM_LITE" = 1 ]; then
   ( cd "$B2D/leaderboard/team_code" && python -c 'import autopilot, torch; print("PDM-Lite imports ok, torch", torch.__version__)' )
+  python -c 'import closed_loop.pdm_label_agent; print("label agent imports ok")'
 fi
 
 echo "=== 3/5 waiting for the CARLA server (up to ${SERVER_WAIT_S}s) ==="
@@ -166,6 +169,8 @@ for ROUTE in $ROUTE_IDS; do
     chmod 777 "$SHARED/record/$ROUTE" "$SHARED/record/$ROUTE/$RUN"
     if [ "$AGENT" = pdm_lite ]; then
       AGENT_FILE="$B2D/leaderboard/team_code/autopilot.py"
+    elif [ "$AGENT" = pdm_label ]; then
+      AGENT_FILE="$REPO/closed_loop/pdm_label_agent.py"
     else
       AGENT_FILE="$REPO/closed_loop/concept_rule_agent.py"
     fi
