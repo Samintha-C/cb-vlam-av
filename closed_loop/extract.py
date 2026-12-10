@@ -15,8 +15,15 @@ Known simplifications:
 - every vehicle in the ego lane corridor is a lead_vehicle (parked or crossing
   ones included); bicycles count as vru; static props as static_obstacle
 - a yellow light binds only if the ego can still stop comfortably before it
-- stop points are lane-centre waypoints: light stop waypoints, and the lane
-  waypoint at each stop sign's trigger volume
+- stop points are lane-centre waypoints: for a light, where Bench2Drive's
+  red-light test draws its line (light_stop_waypoints); for a stop sign, the
+  lane waypoint at its trigger volume
+
+Light stop line: until 2026-12-09 this used CARLA's get_stop_waypoints(),
+which sit up to ~8 m before the junction. PDM-Lite stops nearer the junction,
+past that point, and a light was dropped once its stop point was behind the
+ego, so the concepts said "no constraint" while PDM-Lite waited at a red
+(953 ticks on routes 26990, 28035, 28048, 28099 of the first label run).
 
 Objects and stop points more than LEVEL_TOL_M above or below the route's road
 surface are ignored. Projection is 2D, and without this check two things land
@@ -60,6 +67,40 @@ def _xy(loc):
     return np.array([loc.x, loc.y], dtype=float)
 
 
+def light_stop_waypoints(tl, cmap, step_m=0.5, max_steps=400):
+    """A light's stop line, one waypoint per lane it controls.
+
+    The same construction as ScenarioRunner's RunningRedLightTest
+    (get_traffic_light_waypoints), which scores red-light infractions in
+    Bench2Drive: sample the trigger volume across the road, take each lane's
+    waypoint, and walk it forward until the next step would enter the junction.
+    Falls back to CARLA's get_stop_waypoints() if that finds nothing.
+    """
+    tf = tl.get_transform()
+    yaw = math.radians(tf.rotation.yaw)
+    c = tf.transform(tl.trigger_volume.location)
+    ext = tl.trigger_volume.extent
+    lanes = []
+    for x in np.arange(-0.9 * ext.x, 0.9 * ext.x, 1.0):  # 0.9: stay off the next lane
+        wp = cmap.get_waypoint(carla.Location(x=c.x + x * math.cos(yaw),
+                                              y=c.y + x * math.sin(yaw), z=c.z))
+        if wp is None:
+            continue
+        if not lanes or (lanes[-1].road_id, lanes[-1].lane_id) != (wp.road_id, wp.lane_id):
+            lanes.append(wp)
+    out = []
+    for wp in lanes:
+        for _ in range(max_steps):
+            if wp.is_junction:
+                break
+            nxt = wp.next(step_m)
+            if not nxt or nxt[0].is_junction:
+                break
+            wp = nxt[0]
+        out.append(wp)
+    return out or list(tl.get_stop_waypoints())
+
+
 class ConceptExtractor(object):
 
     def __init__(self, world, cmap, hero, route_waypoints, dt):
@@ -78,7 +119,7 @@ class ConceptExtractor(object):
         # Static scene elements, read once.
         self._lights = []
         for tl in world.get_actors().filter("*traffic_light*"):
-            wps = tl.get_stop_waypoints()
+            wps = light_stop_waypoints(tl, cmap)
             if wps:
                 self._lights.append((
                     tl,

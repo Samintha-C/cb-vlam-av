@@ -227,6 +227,7 @@ def _import_extract():
         stub = types.ModuleType("carla")
         stub.TrafficLightState = types.SimpleNamespace(Red="Red", Yellow="Yellow",
                                                        Green="Green")
+        stub.Location = lambda x=0.0, y=0.0, z=0.0: _V(x, y, z)
         sys.modules["carla"] = stub
     from closed_loop import extract
     return extract
@@ -267,7 +268,7 @@ class _Actor(object):
         return 30.0
 
 
-def _measure(others, grade=0.0, ego_x=10.0):
+def _measure(others, grade=0.0, ego_x=10.0, cmap=None):
     """Ego stopped at ego_x on a 100 m straight road heading east, rising at `grade`."""
     extract = _import_extract()
     route = [types.SimpleNamespace(
@@ -276,8 +277,70 @@ def _measure(others, grade=0.0, ego_x=10.0):
         is_junction=False) for i in range(101)]
     hero = _Actor(1, "vehicle.lincoln.mkz", (ego_x, 0.0, grade * ego_x))
     world = types.SimpleNamespace(get_actors=lambda: _Actors([hero] + others))
-    cmap = types.SimpleNamespace(get_waypoint=lambda loc: types.SimpleNamespace(lane_width=3.5))
+    if cmap is None:
+        cmap = types.SimpleNamespace(get_waypoint=lambda loc: types.SimpleNamespace(lane_width=3.5))
     return extract.ConceptExtractor(world, cmap, hero, route, 0.05).measure()
+
+
+class _Lane(object):
+    """A waypoint on an east-west road with lanes 3.5 m wide; a junction from x=JUNCTION_X."""
+    JUNCTION_X = 60.0
+
+    def __init__(self, x, lane_id):
+        self.road_id, self.lane_id, self.lane_width = 1, lane_id, 3.5
+        self.transform = types.SimpleNamespace(location=_V(x, 3.5 * lane_id, 0.0),
+                                               rotation=types.SimpleNamespace(yaw=0.0))
+        self.is_junction = x >= self.JUNCTION_X
+
+    def next(self, d):
+        return [_Lane(self.transform.location.x + d, self.lane_id)]
+
+
+class _Light(_Actor):
+    """A light whose trigger volume spans lanes 0 and 1 at x=trigger_x."""
+
+    def __init__(self, state, trigger_x=40.0):
+        _Actor.__init__(self, 99, "traffic.traffic_light", (trigger_x, 0.0, 0.0))
+        self.state = state
+        # local x runs across the road: centred between lanes 0 and 1, 3.2 m each way
+        self.trigger_volume = types.SimpleNamespace(location=_V(1.75, 0.0, 0.0),
+                                                    extent=_V(3.2, 1.0, 1.0))
+        self.old_stop = [_Lane(trigger_x, 0)]      # where get_stop_waypoints() would put it
+
+    def get_state(self):
+        return self.state
+
+    def get_transform(self):
+        loc = self._loc
+        # yaw 90: the trigger volume's x axis runs across the road (+y)
+        return types.SimpleNamespace(
+            location=loc, rotation=types.SimpleNamespace(yaw=90.0),
+            transform=lambda v: _V(loc.x - v.y, loc.y + v.x, loc.z + v.z))
+
+    def get_stop_waypoints(self):
+        return self.old_stop
+
+
+def _lane_map():
+    def get_waypoint(loc):
+        return _Lane(loc.x, int(round(loc.y / 3.5)))
+    return types.SimpleNamespace(get_waypoint=get_waypoint)
+
+
+def test_light_stop_line_is_at_the_junction_edge():
+    extract = _import_extract()
+    tl = _Light("Red")
+    wps = extract.light_stop_waypoints(tl, _lane_map())
+    # one waypoint per controlled lane, each 0.5 m short of the junction
+    assert [(w.lane_id, w.transform.location.x) for w in wps] == [(0, 59.5), (1, 59.5)], \
+        [(w.lane_id, w.transform.location.x) for w in wps]
+    # an ego stopped past the trigger (where CARLA's stop waypoint is) still sees the red
+    r = _measure([_Light("Red")], ego_x=50.0, cmap=_lane_map())
+    assert r["light_state"] == "red" and r["binding_kind"] == "red_light", r
+    assert abs(r["dist_to_stop_line_m"] - (59.5 - 50.0 - 2.0)) < 1e-6, r["dist_to_stop_line_m"]
+    # once the front bumper is over the line, the light no longer binds
+    r = _measure([_Light("Red")], ego_x=58.5, cmap=_lane_map())
+    assert r["light_state"] == "none", r
 
 
 def test_hidden_scenario_walkers_under_ego_are_ignored():
@@ -425,6 +488,81 @@ def test_junction_yield_and_brake():
     exp, _, _ = labels.derive(_raw(), _pdm(vehicle_hazard="1", reduced_type="vehicle.tesla.model3",
                                            reduced_dist_m="12.5"))
     assert "binding_kind" not in exp
+
+
+# ---- dataset builder (dataset.py) --------------------------------------------
+def _write_route(run, rid, n, shift_from=None, collide_at=None, stop_from=None):
+    """A fake label-run route: n ticks along +x at 1 m/tick, route 100 m long."""
+    import csv
+    import json
+    d = os.path.join(run, str(rid), "pdm_label")
+    os.makedirs(d)
+    pdm_cols = ["pdm_" + c for c in sorted(_pdm(light_hazard="0"))]
+    with open(os.path.join(d, "ticks_RouteScenario_{}.csv".format(rid)), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["tick"] + pdm_cols + ["raw_json"])
+        for t in range(n):
+            raw = _raw(x=float(t), y=0.0, ego_accel_mps2=0.0, route_progress_m=float(t),
+                       route_length_m=100.0)
+            stop = stop_from is not None and t >= stop_from
+            pdm = _pdm(target_speed_mps="0.0" if stop else "8.0", brake="1" if stop else "0",
+                       light_hazard="1" if stop else "0",
+                       shift_now_m="-3.0" if shift_from is not None and t >= shift_from else "0",
+                       last_obstacle="ParkedObstacle" if shift_from is not None else "")
+            w.writerow([t] + [pdm.get(c[4:], "") for c in pdm_cols] + [json.dumps(raw)])
+    inf = {"collisions_vehicle": [], "collisions_pedestrian": [], "collisions_layout": []}
+    if collide_at is not None:
+        inf["collisions_vehicle"].append(
+            "Agent collided against object with type=vehicle.x and id=1 at "
+            "(x={:.3f}, y=0.0, z=0.0)".format(float(collide_at)))
+    res = {"_checkpoint": {"records": [{"status": "Completed", "scenario_name": "S",
+                                        "scores": {"score_composed": 100.0},
+                                        "infractions": inf}]}}
+    with open(os.path.join(d, "results.json"), "w") as f:
+        json.dump(res, f)
+
+
+def test_dataset_build_cuts_and_splits():
+    import shutil
+    import tempfile
+    from closed_loop import dataset, labels
+    tmp = tempfile.mkdtemp()
+    try:
+        run = os.path.join(tmp, "run")
+        for rid in range(10):
+            _write_route(run, 100 + rid, 40,
+                         shift_from=20 if rid < 3 else None,     # 3 lateral routes
+                         collide_at=30 if rid == 5 else None,
+                         stop_from=35 if rid == 6 else None)
+        _write_route(run, 200, 100)                             # reaches the route end
+        a, m = dataset.build(run, os.path.join(tmp, "out"))
+        r = m["routes"]
+        # collision at tick 30: drop from 2 s (40 ticks) before it, i.e. everything
+        assert r["105"]["collision_tick"] in (29, 30) and r["105"]["kept"] == 0, r["105"]
+        # the last 5 m of a route are trimmed
+        assert r["200"]["kept"] == 95 and r["200"]["end_trimmed"] == 5, r["200"]
+        assert r["100"]["kept"] == 40 and r["100"]["lateral"] and not r["104"]["lateral"]
+        # every route sits in exactly one split, and lateral routes are spread out
+        splits = {k: set(v["routes"]) for k, v in m["splits"].items()}
+        assert not (splits["train"] & splits["val"]) and not (splits["train"] & splits["test"])
+        assert len({r[str(k)]["fold"] for k in (100, 101, 102)}) == 3
+        assert a["concepts"].shape == (len(a["route"]), schema.N_SLOTS)
+        assert set(a["route"]) == {int(k) for k, v in r.items() if v["kept"]}
+        # targets: shifted ticks are shift_left, light stops are class 0
+        sh = (a["route"] == 100) & (a["tick"] >= 20)
+        assert (a["lateral_action"][sh] == labels.LATERAL_ACTIONS.index("shift_left")).all()
+        st = (a["route"] == 106) & (a["tick"] >= 35)
+        assert (a["speed_class"][st] == 0).all() and st.sum() == 5
+        # the stop audit sees the light stops our concepts don't explain
+        au = m["stop_audit"]
+        assert au["pdm_reason_x_binding"]["red_light"] == {"none": 5}, au
+        assert os.path.exists(os.path.join(tmp, "out", "ticks.csv"))
+        # same seed, same folds
+        _, m2 = dataset.build(run, os.path.join(tmp, "out2"))
+        assert {k: v["fold"] for k, v in m2["routes"].items()} == \
+            {k: v["fold"] for k, v in r.items()}
+    finally:
+        shutil.rmtree(tmp)
 
 
 if __name__ == "__main__":

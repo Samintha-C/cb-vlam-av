@@ -73,6 +73,7 @@ CARLA state -> extract.py -> raw measurements -> schema.discretize -> 15 concept
 | `head.py` | rule speed head |
 | `pdm_label_agent.py` | PDM-Lite, unchanged, logging our concepts next to its decisions every tick (stage 3 labels) |
 | `labels.py` | derives the PDM-only concepts and the learned head's targets (speed class, lateral action) from a label log, offline |
+| `dataset.py` | a label run -> the learned head's training set: encoded concepts, ego speed, targets, route-level splits, a stop audit (`python -m closed_loop.dataset <run> <out>`) |
 | `interventions.py` | edits and the one-shot override schedule |
 | `geometry.py` | route projection (numpy only) |
 | `extract.py` | concept measurements from the CARLA API |
@@ -133,8 +134,17 @@ on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
 1. Reference agent: PDM-Lite on the same harness (ran 2026-12-09; reproduces its
    published scores).
 2. Instrument PDM-Lite for concept labels, including the three held fixed here
-   (written 2026-12-09: `pdm_label_agent.py`, `labels.py`,
-   `naut/closed-loop-labels.yaml`; not yet run).
+   (ran 2026-12-09 on 44 routes: 27,985 ticks, 42 routes at DS 100;
+   PDM-Lite collided on 28087 and 28099). `dataset.py` builds the training
+   set from it: 18,592 ticks after dropping the last 5 m of each route and
+   from 2 s before a collision; 26 / 9 / 9 routes train / val / test.
+   Its stop audit found 953 mid-route red-light stop ticks (routes 26990,
+   28035, 28048, 28099) with binding none: the extractor measured to CARLA's
+   stop waypoint, PDM-Lite stops up to ~8 m past it nearer the junction, and
+   the light was dropped once its stop waypoint was behind the ego. The
+   extractor now puts the stop line where Bench2Drive's red-light test does
+   (`extract.light_stop_waypoints`); the label job has to run again to pick
+   that up.
 3. Ground-truth-concept agent with a learned head. Design (2026-12-09): it
    predicts a target-speed class and a lateral action (keep, change lane
    left/right, shift left/right around an obstacle) from the 53 slots;
