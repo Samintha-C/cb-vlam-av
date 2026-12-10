@@ -6,7 +6,9 @@ BasicAgent's local planner following the route; the lane-change concepts are
 held fixed in the smoke test, so nothing lateral reads concepts yet.
 
 Rule:
-- cruise at the speed-limit class
+- cruise at PDM-Lite's cruise speed for the speed-limit class: 0.72 x the
+  limit, capped at 72 km/h (before 2026-12-09 the class was always "30" and
+  the head cruised at 30 km/h; see schema.speed_limit_class)
 - cap at JUNCTION_CAP_KMH when approaching or inside a junction
 - if a constraint binds, cap at a stopping profile sqrt(2 a (d - m)), where d is
   the LOWER edge of the gap bin. Using the lower edge keeps the rule
@@ -23,7 +25,10 @@ from closed_loop import schema
 A_COMF_MPS2 = 3.0
 STOP_MARGIN_M = 1.0
 JUNCTION_CAP_KMH = 20.0
-SPEED_CLASS_KMH = {"30": 30.0, "40": 40.0, "60": 60.0, "90": 90.0}
+CRUISE_RATIO = 0.72          # PDM-Lite's ratio_target_speed_limit
+CRUISE_CAP_KMH = 72.0
+SPEED_CLASS_KMH = {k: min(CRUISE_RATIO * float(k), CRUISE_CAP_KMH)
+                   for k in schema.spec("speed_limit_class")["values"]}
 GAP_LOWER_EDGES_M = (0.0,) + tuple(schema.spec("gap_to_binding_object")["edges"])
 
 

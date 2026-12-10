@@ -141,9 +141,13 @@ CONCEPTS = [
              "within 10 m after leaving one.",
      "edit_test": "set approaching on a straight road -> slows to the junction cap"},
     {"name": "speed_limit_class", "group": "context", "type": "categorical",
-     "values": ["30", "40", "60", "90"],
+     "values": ["50", "80", "100", "120"],
      "na": False, "source": "map", "time": "instant", "smoke": "computed",
-     "desc": "Speed limit (km/h) bucketed at 35 / 50 / 75.",
+     "desc": "Speed limit (km/h) from the per-map limit files PDM-Lite uses "
+             "(extract.route_speed_limits), bucketed at 65 / 90 / 110. "
+             "Town01-05 and 10HD have 50, 80 and 100; Town12/13 add 120. "
+             "Until 2026-12-09 this read the ego's get_speed_limit(), which "
+             "stays at CARLA's default 30 until a sign is passed.",
      "edit_test": "one class up on an empty road -> cruises faster"},
 ]
 
@@ -195,13 +199,13 @@ def bin_index(name, x):
 
 
 def speed_limit_class(kmh):
-    if kmh <= 35.0:
-        return "30"
-    if kmh <= 50.0:
-        return "40"
-    if kmh <= 75.0:
-        return "60"
-    return "90"
+    if kmh <= 65.0:
+        return "50"
+    if kmh <= 90.0:
+        return "80"
+    if kmh <= 110.0:
+        return "100"
+    return "120"
 
 
 def discretize(raw):
@@ -294,6 +298,30 @@ def encode(concepts):
         else:
             x[o:o + int(v)] = 1.0
     return x
+
+
+def decode(x):
+    """Inverse of encode: float vector of N_SLOTS -> concept values.
+
+    Categorical takes the largest slot, binary thresholds at 0.5, ordinal
+    counts the thermometer's lit slots, and a lit n/a slot gives None.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    if x.shape != (N_SLOTS,):
+        raise ValueError("expected {} slots, got {}".format(N_SLOTS, x.shape))
+    out = {}
+    for c in CONCEPTS:
+        o = _OFFSETS[c["name"]]
+        width = len(_slot_names(c))
+        if c["na"] and x[o + width - 1] > 0.5:
+            out[c["name"]] = None
+        elif c["type"] == "categorical":
+            out[c["name"]] = c["values"][int(np.argmax(x[o:o + len(c["values"])]))]
+        elif c["type"] == "binary":
+            out[c["name"]] = bool(x[o] > 0.5)
+        else:
+            out[c["name"]] = int((x[o:o + len(c["edges"])] > 0.5).sum())
+    return out
 
 
 def labels(concepts):

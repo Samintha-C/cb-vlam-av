@@ -74,6 +74,8 @@ CARLA state -> extract.py -> raw measurements -> schema.discretize -> 15 concept
 | `pdm_label_agent.py` | PDM-Lite, unchanged, logging our concepts next to its decisions every tick (stage 3 labels) |
 | `labels.py` | derives the PDM-only concepts and the learned head's targets (speed class, lateral action) from a label log, offline |
 | `dataset.py` | a label run -> the learned head's training set: encoded concepts, ego speed, targets, route-level splits, a stop audit (`python -m closed_loop.dataset <run> <out>`) |
+| `learned_head.py` | the learned head: linear or MLP over the 53 slots (+ ego speed), speed class + lateral action; save, load, predict |
+| `train_head.py` | trains the four variants with route-fold cross-validation and runs concept-edit checks (`python -m closed_loop.train_head <dataset> <out>`) |
 | `interventions.py` | edits and the one-shot override schedule |
 | `geometry.py` | route projection (numpy only) |
 | `extract.py` | concept measurements from the CARLA API |
@@ -143,14 +145,63 @@ on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
    stop waypoint, PDM-Lite stops up to ~8 m past it nearer the junction, and
    the light was dropped once its stop waypoint was behind the ego. The
    extractor now puts the stop line where Bench2Drive's red-light test does
-   (`extract.light_stop_waypoints`); the label job has to run again to pick
-   that up.
+   (`extract.light_stop_waypoints`). The rerun with it (2026-12-09,
+   `labels/20261209_210812_PST`, commit 0846d32): 26,030 ticks, 18,447 kept,
+   and stops without a concept reason fell from 1,041 to 86 (stop signs and
+   PDM-Lite's forecast-collision brakes, at most 17 ticks on any route).
+   The 5 m end trim is still needed: without it 3,561 more stops are
+   unexplained, because the routes end before the junction.
 3. Ground-truth-concept agent with a learned head. Design (2026-12-09): it
    predicts a target-speed class and a lateral action (keep, change lane
    left/right, shift left/right around an obstacle) from the 53 slots;
    linear and small-MLP heads, each with and without measured ego speed;
    behaviour cloning on PDM-Lite's drives first, DAgger only if closed loop
    drifts. This tests whether the vocabulary is complete and whether edits
-   steer.
+   steer. Offline results (2026-12-09, labels `20261209_210812_PST` with the
+   speed-limit and bypass fixes below, 5 route folds; pooled over all
+   out-of-fold test ticks, fold sd in brackets;
+   `outputs/closed_loop/heads/20261209_210812_PST_v2/results.json`):
+
+   | | linear | linear+speed | mlp | mlp+speed |
+   |---|---|---|---|---|
+   | speed class acc (majority 0.36) | 0.59 (0.07) | 0.60 (0.07) | 0.59 (0.07) | **0.71** (0.08) |
+   | speed MAE km/h | 8.5 | 7.9 | 8.6 | 6.7 |
+   | stop recall / precision | 0.84 / 0.82 | 0.85 / 0.79 | 0.81 / 0.86 | 0.87 / 0.85 |
+   | lateral acc (majority 0.92) | 0.96 | 0.97 | 0.97 | 0.96 |
+   | lateral balanced acc | 0.58 | 0.60 | 0.49 | 0.59 |
+   | edit: red light at the line -> stop | **0.77** | 0.29 | 0.14 | 0.07 |
+   | edit: red turns green -> faster | 0.93 | 0.95 | 0.92 | 0.97 |
+   | edit: gap one bin closer -> not faster | 0.65 | 0.70 | 0.75 | 0.84 |
+   | edit: limit 50 -> 80 -> faster | 0.93 | 0.90 | 0.95 | 0.86 |
+   | edit: bypass, lane blocked -> keep | 0.75 | 0.79 | 0.78 | 0.70 |
+   | edit: bypass, free vs blocked -> more left | 1.00 | 1.00 | 1.00 | 1.00 |
+
+   Ego speed buys accuracy and costs steerability. The red-light edit stops
+   every head when the ego is already near standstill, but at 5+ m/s the
+   MLPs almost never stop. The data has no "red at 0-2 m while moving" ticks
+   (PDM-Lite brakes early), so that edit is off-distribution; edit
+   augmentation or DAgger would cover it. The linear head, which can't fit
+   those interactions, obeys it best.
+
+   Label fixes behind these numbers (2026-12-09):
+   - `speed_limit_class` read the ego's `get_speed_limit()`, stuck at
+     CARLA's default 30. It now comes from PDM-Lite's per-map files
+     (`team_code/speed_limits/<Town>_speed_limits.npy`, 50 / 80 / 100 here,
+     120 in Town12/13) with PDM-Lite's 5 m carry-forward
+     (`extract.route_speed_limits`); classes are now 50 / 80 / 100 / 120 and
+     the rule head cruises at PDM-Lite's 0.72 x limit. Older logs are
+     relabelled from PDM-Lite's logged limit (`labels.derive`).
+   - Bypass labels follow how PDM-Lite bypasses: it shifts its route at once
+     and, on two-way roads, waits at the shift start until the oncoming lane
+     is clear. The lateral target is shift only when committed (route shifted
+     at the ego) or moving into a cleared shift; once committed,
+     `lane_change_required` is none and `target_lane_free` n/a. With the
+     lane not free, keep / shift_left went from 863 / 986 to 1,383 / 224
+     (the 224: one-way roads, where PDM-Lite doesn't check).
+   Edit checks dropped as not expert behaviour: "free -> shift now" (PDM-Lite
+   keeps its lane until ~10 m from the shift) and limit 80 -> 100 (free-road
+   targets 51 vs 54 km/h). A Codex adversarial review (2026-12-09) found the
+   first results averaged folds instead of ticks and misnamed a lateral
+   metric; both fixed.
 4. Camera concept predictor.
 5. VLA backbone.

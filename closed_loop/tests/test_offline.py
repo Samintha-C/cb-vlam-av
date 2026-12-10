@@ -96,13 +96,14 @@ def test_light_beyond_40m_is_none():
 def test_speed_head_monotone_and_zero_only_in_bottom_bin():
     speeds = []
     for b in range(6):
-        c = schema.discretize(_raw(speed_limit_kmh=90.0))
+        c = schema.discretize(_raw(speed_limit_kmh=100.0))
         c.update(binding_constraint="red_light", gap_to_binding_object=b, time_to_conflict=2)
         speeds.append(head.speed_head(c)[0])
     assert speeds[0] == 0.0 and all(s > 0 for s in speeds[1:]), speeds
     assert all(a < b for a, b in zip(speeds, speeds[1:])), speeds
     c = schema.discretize(_raw(speed_limit_kmh=50.0))
-    assert head.speed_head(c) == (40.0, "cruise")
+    assert head.speed_head(c) == (36.0, "cruise")       # PDM-Lite's 0.72 x limit
+    assert head.SPEED_CLASS_KMH["100"] == head.SPEED_CLASS_KMH["120"] == 72.0
     c["junction_phase"] = "inside"
     assert head.speed_head(c) == (20.0, "junction")
 
@@ -444,10 +445,27 @@ def test_two_way_bypass_labels_situation_not_action():
         scen_path_clear="1", shift_ahead_m="-3.2", last_obstacle="ParkedObstacleTwoWays",
         target_speed_mps=str(50 / 3.6)))
     assert exp["target_lane_free"] is True and tgt["lateral_action"] == "shift_left", (exp, tgt)
-    # past the obstacle, the scenario has left PDM-Lite's list but the route is still shifted
-    exp, tgt, _ = labels.derive(raw, _pdm(shift_now_m="-3.0", last_obstacle="ParkedObstacleTwoWays"))
-    assert exp["bypass_required"] and exp["lane_change_required"] == "left"
+    # the route ahead is already shifted but the oncoming lane isn't clear: PDM-Lite
+    # waits at the start of the shift, so the car is not shifting yet
+    exp, tgt, _ = labels.derive(raw, _pdm(
+        scen_type="ParkedObstacleTwoWays", scen_dist_m="12", scen_direction="right",
+        scen_path_clear="0", shift_ahead_m="-3.2", last_obstacle="ParkedObstacleTwoWays",
+        target_speed_mps="0.0", brake="0"))
+    assert exp["lane_change_required"] == "left" and exp["target_lane_free"] is False
+    assert tgt["lateral_action"] == "keep" and tgt["speed_class"] == 0, tgt
+    # a stopped car does not start a shift on a one-way road either
+    exp, tgt, _ = labels.derive(_raw(ego_speed_mps=0.0), _pdm(
+        scen_type="ParkedObstacle", scen_dist_m="12", scen_direction="right",
+        shift_ahead_m="-3.2", last_obstacle="ParkedObstacle"))
+    assert tgt["lateral_action"] == "keep" and exp["lane_change_required"] == "left"
+    # past the obstacle, the scenario has left PDM-Lite's list but the route is still
+    # shifted at the ego: committed, so the bypass's lane change is under way
+    exp, tgt, notes = labels.derive(raw, _pdm(shift_now_m="-3.0",
+                                              last_obstacle="ParkedObstacleTwoWays"))
+    assert exp["bypass_required"] and exp["lane_change_required"] == "none"
+    assert exp["target_lane_free"] is None and notes["lane_change_required"] == "bypass_underway"
     assert tgt["lateral_action"] == "shift_left"
+    _concepts(raw, exp)
     # an emergency-vehicle shift is an action with no bypass behind it
     exp, tgt, _ = labels.derive(raw, _pdm(shift_now_m="2.0", last_obstacle=""))
     assert not exp["bypass_required"] and exp["lane_change_required"] == "none"
@@ -488,6 +506,35 @@ def test_junction_yield_and_brake():
     exp, _, _ = labels.derive(_raw(), _pdm(vehicle_hazard="1", reduced_type="vehicle.tesla.model3",
                                            reduced_dist_m="12.5"))
     assert "binding_kind" not in exp
+
+
+def test_speed_limit_from_pdm_for_old_logs_only():
+    from closed_loop import labels
+    old = _raw(speed_limit_kmh=30.0)                     # get_speed_limit()'s default
+    exp, _, notes = labels.derive(old, _pdm(speed_limit_mps=str(80 / 3.6)))
+    assert abs(exp["speed_limit_kmh"] - 80.0) < 1e-6 and notes["speed_limit_class"]
+    assert _concepts(old, exp)["speed_limit_class"] == "80"
+    new = _raw(speed_limit_kmh=100.0, speed_limit_source="map")
+    exp, _, _ = labels.derive(new, _pdm(speed_limit_mps=str(80 / 3.6)))
+    assert "speed_limit_kmh" not in exp                  # the extractor's own value stands
+    assert [schema.speed_limit_class(k) for k in (30, 50, 80, 100, 120)] == \
+        ["50", "50", "80", "100", "120"]
+
+
+def test_route_speed_limits_carry_forward_like_pdm_lite():
+    extract = _import_extract()
+    # a straight route along x; the map says 50 before x=12 and 80 from there
+    route = np.array([(float(x), 0.0, 0.0) for x in range(31)])
+    S = route[:, 0].copy()
+    locs = np.array([(float(x), 0.0, 0.0) for x in range(31)])
+    lim = np.where(locs[:, 0] < 12.0, 50.0, 80.0)
+    out = extract.route_speed_limits(route, S, locs, lim, spacing_m=5.0)
+    # looked up at 0, 5, 10, 15, ...: the 50 from x=10 is carried to x=14
+    assert list(out[10:16]) == [50.0] * 5 + [80.0], out
+    assert out[0] == 50.0 and out[-1] == 80.0
+    # without a limit file the extractor falls back to the ego's limit, and says so
+    r = _measure([])
+    assert r["speed_limit_source"] == "ego" and r["speed_limit_kmh"] == 30.0
 
 
 # ---- dataset builder (dataset.py) --------------------------------------------
@@ -561,6 +608,98 @@ def test_dataset_build_cuts_and_splits():
         _, m2 = dataset.build(run, os.path.join(tmp, "out2"))
         assert {k: v["fold"] for k, v in m2["routes"].items()} == \
             {k: v["fold"] for k, v in r.items()}
+    finally:
+        shutil.rmtree(tmp)
+
+
+# ---- learned head (learned_head.py, train_head.py) --------------------------
+def test_decode_inverts_encode():
+    c = schema.discretize(_raw(binding_kind="red_light", binding_gap_m=3.0,
+                               time_to_conflict_s=0.5, light_state="red",
+                               dist_to_stop_line_m=3.0, junction_phase="approaching"))
+    assert schema.decode(schema.encode(c)) == c
+    c = schema.discretize(_raw())
+    assert schema.decode(schema.encode(c)) == c
+
+
+def test_learned_head_shapes_save_load_and_predict():
+    import shutil
+    import tempfile
+    import torch
+    from closed_loop import labels, learned_head
+    x = torch.as_tensor(np.stack([schema.encode(schema.discretize(_raw()))] * 3))
+    v = torch.tensor([0.0, 5.0, 10.0])
+    for kind in learned_head.KINDS:
+        for use_speed in (False, True):
+            h = learned_head.ConceptHead(kind, use_speed).eval()
+            s, l = h(x, v)
+            assert s.shape == (3, learned_head.N_SPEED) and l.shape == (3, learned_head.N_LATERAL)
+    assert learned_head.N_SPEED == 11 and learned_head.CLASS_KMH[0] == 0.0
+    assert list(learned_head.CLASS_KMH) == sorted(learned_head.CLASS_KMH)
+    tmp = tempfile.mkdtemp()
+    try:
+        h = learned_head.ConceptHead("mlp", True).eval()
+        p = os.path.join(tmp, "head.pt")
+        learned_head.save(h, p)
+        h2 = learned_head.load(p)
+        assert torch.allclose(h(x, v)[0], h2(x, v)[0])
+        kmh, lat, probs = learned_head.predict(h2, schema.discretize(_raw()), 5.0)
+        assert kmh in learned_head.CLASS_KMH and lat in labels.LATERAL_ACTIONS
+        assert abs(probs["speed"].sum() - 1.0) < 1e-5
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_concept_edits_stay_valid():
+    from closed_loop import train_head
+    free = schema.discretize(_raw(ego_speed_mps=8.0))
+    lead = schema.discretize(_raw(binding_kind="lead_vehicle", binding_gap_m=12.0,
+                                  time_to_conflict_s=3.0))
+    red = schema.discretize(_raw(binding_kind="red_light", binding_gap_m=1.0,
+                                 time_to_conflict_s=float("inf"), light_state="red",
+                                 dist_to_stop_line_m=1.0))
+    cases = {"gap_closer": lead, "red_at_line": free, "red_to_green": red,
+             "limit_50_to_80": free, "bypass_blocked": free}
+    for name, (fn, _) in train_head.EDITS.items():
+        c = fn(dict(cases[name]), 8.0)
+        assert c is not None, name
+        schema.validate(c)           # every edit leaves a valid concept vector
+        schema.encode(c)
+    for fn in train_head.CONTRASTS["bypass_contrast"]:
+        schema.validate(fn(dict(free), 8.0))
+    c = train_head.EDITS["gap_closer"][0](dict(lead), 8.0)
+    assert c["gap_to_binding_object"] == lead["gap_to_binding_object"] - 1
+    assert train_head.EDITS["gap_closer"][0](dict(free), 8.0) is None
+    assert train_head.EDITS["red_to_green"][0](dict(red), 0.0)["binding_constraint"] == "none"
+
+
+def test_train_head_runs_on_a_tiny_dataset():
+    import shutil
+    import tempfile
+    from closed_loop import dataset, train_head
+    tmp = tempfile.mkdtemp()
+    try:
+        run = os.path.join(tmp, "run")
+        for rid in range(10):
+            _write_route(run, 100 + rid, 40, shift_from=20 if rid < 3 else None,
+                         stop_from=30 if rid % 2 else None)
+        dataset.build(run, os.path.join(tmp, "ds"))
+        res = train_head.run(os.path.join(tmp, "ds"), os.path.join(tmp, "heads"),
+                             variants=["linear", "mlp+speed"], folds=[0], log=lambda *a: None)
+        for name in ("linear", "mlp+speed"):
+            assert "test.speed_acc" in res["variants"][name], res["variants"][name]
+        # with one fold, pooled and fold mean coincide
+        r = res["variants"]["linear"]["test.speed_acc"]
+        assert abs(r["pooled"] - r["mean"]) < 1e-9, r
+        # pooling over folds weights ticks, not folds
+        from closed_loop.train_head import metrics_from
+        ys = np.array([0, 0, 0, 1]); ps = np.array([0, 0, 0, 0])
+        lat = np.zeros(4, dtype=np.int64); kmh = np.zeros(4, dtype=np.float32)
+        assert metrics_from(ps, lat, ys, lat, kmh)["speed_acc"] == 0.75
+        m = metrics_from(ps, np.array([0, 3, 1, 0]), ys, np.array([0, 3, 3, 3]), kmh)
+        assert m["lateral_acc_non_keep"] == 1 / 3 and m["lateral_detect_non_keep"] == 2 / 3
+        for name in ("linear", "mlp+speed"):
+            assert os.path.exists(os.path.join(tmp, "heads", name, "fold0", "head.pt"))
     finally:
         shutil.rmtree(tmp)
 

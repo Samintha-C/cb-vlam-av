@@ -36,6 +36,7 @@ moves, and the trigger never fires (route 27529, 2026-12-09).
 """
 
 import math
+import os
 
 import numpy as np
 
@@ -52,6 +53,7 @@ VRU_ENTRY_HORIZON_S = 2.0
 STOPPED_MPS = 0.1           # ScenarioRunner's stop-sign speed threshold
 ADJ_AHEAD_M = 30.0          # adjacent-lane window along the route, for
 ADJ_BEHIND_M = 30.0         # target_lane_free (labels.py)
+SPEED_LIMIT_SPACING_M = 5.0  # as PDM-Lite: look the limit up every 5 m of route
 LEVEL_TOL_M = 4.0           # max height off the route's road surface. Walker
                             # origins sit ~1 m up; hidden actors are 50-500 m
                             # down; overpasses clear by more than 5 m
@@ -65,6 +67,35 @@ _LIGHT = {
 
 def _xy(loc):
     return np.array([loc.x, loc.y], dtype=float)
+
+
+def speed_limit_file(map_name):
+    """PDM-Lite's per-map limit file: $CL_SPEED_LIMITS_DIR, else team_code/speed_limits."""
+    d = os.environ.get("CL_SPEED_LIMITS_DIR") or os.path.join(
+        os.environ.get("LEADERBOARD_ROOT", ""), "team_code", "speed_limits")
+    return os.path.join(d, "{}_speed_limits.npy".format(map_name.split("/")[-1]))
+
+
+def route_speed_limits(route_xyz, S, locations, limits_kmh, spacing_m=SPEED_LIMIT_SPACING_M):
+    """Speed limit (km/h) at each route point, the way PDM-Lite's planner computes it.
+
+    PrivilegedRoutePlanner.compute_speed_limits: at every spacing_m of route,
+    take the limit of the nearest point (3D) in the map's limit file, and
+    carry it forward to the next lookup. So a car stopped just before a road
+    boundary keeps the limit of the road it is on.
+    """
+    route_xyz = np.asarray(route_xyz, dtype=float)
+    locations = np.asarray(locations, dtype=float)
+    limits_kmh = np.asarray(limits_kmh, dtype=float)
+    out = np.empty(len(route_xyz))
+    current, last_bucket = None, None
+    for i, (q, s) in enumerate(zip(route_xyz, S)):
+        bucket = int(s // spacing_m)
+        if bucket != last_bucket:
+            current = float(limits_kmh[int(np.argmin(((locations - q) ** 2).sum(axis=1)))])
+            last_bucket = bucket
+        out[i] = current
+    return out
 
 
 def light_stop_waypoints(tl, cmap, step_m=0.5, max_steps=400):
@@ -133,6 +164,20 @@ class ConceptExtractor(object):
             self._stops.append((s.id, _xy(wp.transform.location), wp.transform.location.z))
         self._served_stops = set()
         self._since_junction_m = math.inf
+
+        # Speed limits along the route, from PDM-Lite's map files; the ego's
+        # get_speed_limit() only if the file is missing.
+        self._limits, self.speed_limit_source = None, "ego"
+        path_ = speed_limit_file(cmap.name) if hasattr(cmap, "name") else ""
+        if path_ and os.path.exists(path_):
+            data = np.load(path_, allow_pickle=True).item()
+            xyz = np.column_stack([self.path.xy, self.path.z])
+            self._limits = route_speed_limits(xyz, self.path.S, data["locations"],
+                                              data["speed_limits"])
+            self.speed_limit_source = "map"
+        else:
+            print("[ConceptExtractor] no speed-limit file at {!r}; using the ego's "
+                  "get_speed_limit()".format(path_), flush=True)
 
     # ------------------------------------------------------------------
     def _rel(self, q, i0, i1, ego_along):
@@ -339,7 +384,9 @@ class ConceptExtractor(object):
             "lateral_offset_m": lateral, "heading_error_deg": heading,
             "lead_gap_m": lead_gap, "lead_closing_mps": lead_closing,
             "junction_phase": phase,
-            "speed_limit_kmh": hero.get_speed_limit(),
+            "speed_limit_kmh": (float(self._limits[i]) if self._limits is not None
+                                else hero.get_speed_limit()),
+            "speed_limit_source": self.speed_limit_source,
             **adj,
             # fixed until PDM-Lite labels exist
             "lane_change_required": "none", "target_lane_free": None,
