@@ -8,7 +8,7 @@ A Scene records the ego's own state and recent history, the objects around it,
 traffic lights and stop signs, and a few map facts. It records facts, not
 decisions: which object binds, what counts as "in the lane" or "pending" is
 left to the taxonomies. extract.concepts_from_scene (the 15 concepts) is the
-first taxonomy; the object features, attribute bank and random control of E1
+first taxonomy; the object features, attribute bank and random control of the taxonomy experiment
 come next. Taxonomies read a Scene and the route, never the CARLA world, so:
 - the same code runs live in an agent and offline on logged Scenes;
 - a world edit (a red light at the line, a pedestrian on the crossing path) is
@@ -170,6 +170,8 @@ class Route:
     yaw_deg: list
     is_junction: list         # HD map
     commands: Optional[list] = None   # navigation: RoadOption name per point
+    lanes: Optional[list] = None      # HD map: [road_id, lane_id] per point, for the
+                                      # route's own lane changes (logged from 2026-12-10)
     map_name: str = ""
     version: int = SCENE_VERSION
 

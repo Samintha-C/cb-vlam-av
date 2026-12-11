@@ -1,0 +1,104 @@
+# Closed-loop stage 4: the taxonomy experiment offline, the full grid
+# (closed_loop/STAGE4_DESIGN.md, section 6). CPU only.
+#
+# An Indexed Job with one pod per taxonomy arm (8), all
+# running at once. Each pod:
+# 1. builds the taxonomy dataset from the Scene-log rerun
+#    (closed_loop/taxonomy_data.py; deterministic, ~1 min, written to /tmp so pods
+#    don't race; pod 0 also copies its manifest.json, with the fallback
+#    agreement, to the run dir);
+# 2. trains its arm with closed_loop/taxonomy_train.py: route, family and town
+#    folds; linear, MLP, group-budget (k 5/10/15) and scalar-budget (m 5/15/30)
+#    heads; with and without ego speed; MLP over seeds 0-2, and every head
+#    over seeds 0-2 for the random arm (its projection depends on the seed).
+# Output: /sc-rwx-vol/cbvlam/closed_loop/taxonomy/runs/$RUN/{oof,heads}/<arm>/...,
+# logs in .../logs/<arm>.log.
+#
+# Afterwards, on a laptop after copying the run dir down (it is small), in
+# this order (the attribute_bank gate reads the edits' results):
+#   python -m closed_loop.world_edits <run dir> <taxonomy build> <label run>
+#   python -m closed_loop.taxonomy_gates <run dir> <taxonomy build>
+# where <taxonomy build> is a local `python -m closed_loop.taxonomy_data` of the same run.
+#
+# Sizing (requests == limits): measured on a laptop on 2026-12-10, the attribute bank with
+# every head took ~32 s per fold and seed using ~2.4 cores; budgeted refits
+# now also pick their weight decay (3 fits each), so allow ~1 h per pod and
+# ~2 h for the random arm, which trains every head three times. 4 CPU with torch on 4
+# threads; the arrays are ~110 MB and torch ~1 GB, so 4 GiB of RAM.
+# Deadline 4 h.
+#
+# Push closed_loop/ before applying: the pods clone the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-taxonomy
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-taxonomy
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 14400
+  completionMode: Indexed
+  completions: 8
+  parallelism: 8
+  backoffLimitPerIndex: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-taxonomy
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      containers:
+        - name: taxonomy
+          image: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              ARMS=(nav_only named_pdm named_rules objects objects_pdm random attributes objects_pdm_internals)
+              ARM=${ARMS[$JOB_COMPLETION_INDEX]}
+              OUT=/sc-rwx-vol/cbvlam/closed_loop/taxonomy/runs/$RUN
+              mkdir -p "$OUT/logs"
+              exec > >(tee -a "$OUT/logs/$ARM.log") 2>&1
+              echo "=== $(date -u +%FT%TZ) taxonomy arm $ARM (index $JOB_COMPLETION_INDEX) ==="
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              cd /tmp/cb-vlam-av
+              echo "repo $(git rev-parse --short HEAD)"
+              python -m closed_loop.taxonomy_data "$LABELS" /tmp/taxonomy
+              if [ "$JOB_COMPLETION_INDEX" = 0 ]; then
+                cp /tmp/taxonomy/manifest.json "$OUT/taxonomy_manifest.json"
+              fi
+              python -m closed_loop.taxonomy_train /tmp/taxonomy "$OUT" --arms "$ARM" --threads 4
+              echo "=== $(date -u +%FT%TZ) done ==="
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: RUN
+              value: "full_v1"
+            - name: LABELS
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels/20261210_154123_PST
+          resources:
+            requests:
+              cpu: "4"
+              memory: "4Gi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol

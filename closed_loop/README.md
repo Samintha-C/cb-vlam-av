@@ -80,16 +80,23 @@ CARLA state -> perceive.py -> Scene -> extract.py -> raw measurements
 | `interventions.py` | edits and the one-shot override schedule |
 | `geometry.py` | route projection (numpy only) |
 | `scene.py` | the Scene: ego state and history, objects, lights, stop signs, map facts for one tick; its JSONL log (stage 4) |
-| `perceive.py` | `TruthPerceiver`: a Scene from CARLA's ground truth, every tick (rung R1) |
+| `perceive.py` | `TruthPerceiver`: a Scene from CARLA's ground truth, every tick |
 | `extract.py` | the 15 concepts' raw measurements from a Scene (`concepts_from_scene`); no CARLA |
-| `extract_legacy.py` | the pre-split extractor, frozen; only the M0 label rerun's split check uses it |
+| `taxonomies.py` | the taxonomy experiment's arms (nav-only, named-PDM, named-rules, object list, object list + PDM, random projection, attribute bank, object list + PDM internals): each a feature vector from one Scene; the fallback definitions of the 4 PDM-sourced concepts |
+| `taxonomy_data.py` | a label run with Scene logs -> every arm's features, targets, route/family/town folds, fallback agreement with PDM-Lite (`python -m closed_loop.taxonomy_data <run> <out>`) |
+| `taxonomy_train.py` | the taxonomy experiment's heads (linear, MLP, group and scalar budgets) on every split; out-of-fold predictions and fold heads (`python -m closed_loop.taxonomy_train <taxonomy build> <out>`) |
+| `taxonomy_gates.py` | the taxonomy experiment's metrics, paired route bootstrap and the four gates; writes `REPORT.md` (`python -m closed_loop.taxonomy_gates <run> <taxonomy build>`) |
+| `world_edits.py` | Scene edits, slot edits and slot-world agreement on the trained fold heads (`python -m closed_loop.world_edits <run> <taxonomy build> <label run>`) |
 | `concept_rule_agent.py` | the Leaderboard agent; per-tick CSV log |
 | `run_b2d.py` | Bench2Drive's evaluator, connecting to an already-running server instead of launching one |
 | `configs/*.json` | one per run: the agent (`concept`, `pdm_lite` or `pdm_label`) and any intervention |
 | `scripts/run_routes.sh` | what the cluster jobs run: routes × runs on the harness |
-| `scripts/check_scene_log.py` | after a label run: the live split check, an offline replay of every logged Scene against the CSV, Scene log sizes |
+| `scripts/check_scene_log.py` | after a label run: an offline replay of every logged Scene against the CSV, Scene log sizes |
+| `scripts/calibration_check.py` | would fold-local calibration change named-rules' `junction_yield` constants? (it would: the taxonomy experiment's named-rules gates are exploratory) |
+| `scripts/render_smoke.py` | render smoke test for the camera label run: CARLA rendering on a cluster GPU, tick cost with a camera rig, whether sensor ids are actor ids (`naut/closed-loop-render-smoke.yaml`) |
 | `scripts/summarize_runs.py` | per route and run: scores, concept coverage, override effect, the paired comparison with the baseline, PDM-Lite's published result |
 | `tests/test_offline.py` | CARLA-free checks (`python closed_loop/tests/test_offline.py`) |
+| `tests/test_taxonomy.py` | stage 4's taxonomy experiment code: fallbacks on hand-built Scenes, layouts, the group-lasso order, bootstrap verdicts, world edits, a tiny training run |
 
 ## The harness
 Bench2Drive as forked in carla_garage (`autonomousvision/carla_garage`, branch
@@ -208,20 +215,46 @@ on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
    targets 51 vs 54 km/h). A Codex adversarial review (2026-12-09) found the
    first results averaged folds instead of ticks and misnamed a lateral
    metric; both fixed.
-4. Realistic concept extraction (draft design: [STAGE4_DESIGN.md](STAGE4_DESIGN.md)).
-   Concepts computed from what a car could have (sensors, navigation, an SD
-   map) instead of sim truth and PDM-Lite internals. Experiment E1 first
-   tests whether the small named taxonomy limits the head, against richer
-   object-level features, a random-feature control and a ~400-attribute
-   bank; then a ladder of perception rungs, from visible truth to learned
-   camera and lidar perception.
+4. Concepts from sensors (draft design: [STAGE4_DESIGN.md](STAGE4_DESIGN.md),
+   revised 2026-12-10). Two sides: privileged information (sim truth, the HD
+   map, PDM-Lite internals) labels the concepts and scores the agent; while
+   driving, the car has only its cameras, odometry, route and an SD map, and
+   a learned concept predictor reads the concepts from them. The taxonomy experiment
+   first tests, on true values, whether the small named taxonomy limits the
+   head, against richer object-level features, a random-feature control and
+   a ~400-attribute bank. The concept-predictor experiment then trains the predictor on paired
+   camera frames and Scenes from a GPU label run, and drives with its
+   outputs.
 
-   M0 (2026-12-10), built and tested offline, not yet run on the cluster:
-   extraction now goes CARLA -> `perceive.TruthPerceiver` -> Scene ->
-   `extract.concepts_from_scene`. The label agent logs every tick's Scene
-   (`scenes_<route>.jsonl`). For the rerun it also computes the concepts
-   with the frozen old extractor and records any difference
-   (`scene_check_<route>.json`); the CSV keeps the old extractor's values.
-   Job: `naut/closed-loop-labels-scenes.yaml`; afterwards run
-   `scripts/check_scene_log.py` on the copied run.
+   Scene logging (2026-12-10): extraction now goes CARLA -> `perceive.TruthPerceiver`
+   -> Scene -> `extract.concepts_from_scene`. The label agent logs every
+   tick's Scene (`scenes_<route>.jsonl`). The rerun
+   (`naut/closed-loop-labels-scenes.yaml`, `labels/20261210_154123_PST`, 44
+   routes) also computed every tick with the pre-split extractor and found no
+   difference on any tick, and `scripts/check_scene_log.py` replayed every
+   logged Scene to the same concepts (copy in
+   `outputs/closed_loop/labels/20261210_154123_PST`; 276 MB of Scene logs).
+   The pre-split extractor (`extract_legacy.py`) and that live check were
+   then deleted; both are in git at ed8d1f6.
+
+   The offline taxonomy experiment (built 2026-12-10, full run pending): `taxonomies.py`, `taxonomy_data.py`,
+   `taxonomy_train.py`, `taxonomy_gates.py`, `world_edits.py`. On the Scene-log rerun's 18,730
+   kept ticks, named-PDM equals stage 3's concepts on every tick. The fallbacks
+   against PDM-Lite's labels: `bypass_required` precision 0.84, recall 0.90;
+   `junction_yield` precision 0.40, recall 0.85 (straight-line prediction
+   fires more often than PDM-Lite's forecast). The full grid runs as
+   `naut/closed-loop-taxonomy.yaml`, one pod per arm. The camera label run's render smoke test is
+   `naut/closed-loop-render-smoke.yaml`; future label runs also log each
+   route point's lane (`Route.lanes`), so the route's own lane changes come
+   from the map. A Codex adversarial review (2026-12-10) found that a first
+   version read those lane changes from PDM-Lite's planner for every arm,
+   which is the rule behind the `change_left`/`change_right` targets; it now
+   reads only the map, so on the Scene-log rerun (no lanes logged) only named-PDM, object list + PDM and object list + PDM internals
+   see them (160 ticks on 14 routes). The same review made the attribute-bank gate complete (the attribute bank's
+   slot edits), kept every lateral action in each bootstrap resample, and
+   made incomplete runs report "missing" instead of a pass. Its second pass
+   flagged that named-rules' `junction_yield` constants were tuned on the taxonomy experiment's routes;
+   `scripts/calibration_check.py` confirmed fold-local tuning would pick
+   others, so gates involving named-rules are exploratory until they are calibrated
+   on other routes.
 5. VLA backbone.

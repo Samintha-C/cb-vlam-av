@@ -1,12 +1,12 @@
 """PDM-Lite, unchanged, plus a per-tick log of our concepts and its decisions.
 
-Stage 3 labels: PDM-Lite drives; on every tick this agent also runs our
-extractor (extract.py) and logs its raw measurements next to what PDM-Lite
-decided and why. labels.derive turns a logged tick into the expert concepts and
+Stage 3 labels: PDM-Lite drives; on every tick this agent also computes our
+concepts (perceive.TruthPerceiver, then extract.concepts_from_scene) and logs
+their raw measurements next to what PDM-Lite decided and why. labels.derive turns a logged tick into the expert concepts and
 the learned head's targets offline, so the derivation can change without
 rerunning CARLA.
 
-PDM-Lite's control is returned untouched: the extractor only reads the world.
+PDM-Lite's control is returned untouched: the perceiver only reads the world.
 The log is one CSV row per tick in $CL_LOG_DIR, ticks_<save name>.csv:
 - the same leading columns as concept_rule_agent (pose, speed, control)
 - PDM_COLUMNS, prefixed "pdm_" (see below)
@@ -14,16 +14,13 @@ The log is one CSV row per tick in $CL_LOG_DIR, ticks_<save name>.csv:
   their fixed values; derive() fills them
 - raw_json: the extractor's full raw dict, for re-discretizing offline
 
-Stage 4 (M0) adds, per route:
-- scenes_<save name>.jsonl: the Scene of every tick (scene.py), from
-  perceive.TruthPerceiver. The route is the first line. Taxonomies are
-  computed from these offline.
-- scene_check_<save name>.json: the split check. Every tick computes the
-  concepts twice, with the frozen old extractor (extract_legacy.py) and with
-  extract.concepts_from_scene on the Scene, and counts the ticks where any
-  value differs, by key, with the first examples. For this rerun the CSV keeps
-  the old extractor's values, and an error in the new path is recorded there,
-  never raised, so the labels cannot be lost to it.
+Stage 4's Scene logging adds, per route, scenes_<save name>.jsonl: the Scene of every
+tick (scene.py), the same Scene the concepts were computed from. The route is
+the first line. Taxonomies are computed from these offline, and
+scripts/check_scene_log.py checks that the log reproduces the CSV's concepts.
+(The Scene-log rerun, labels/20261210_154123_PST, also computed every tick with the
+pre-split extractor and found no difference on any tick; that extractor,
+extract_legacy.py, was deleted afterwards and is in git at ed8d1f6.)
 
 Needs PDM-Lite's team_code on sys.path (run_routes.sh adds it) and
 IS_BENCH2DRIVE=1, as for the plain pdm_lite runs.
@@ -31,13 +28,11 @@ IS_BENCH2DRIVE=1, as for the plain pdm_lite runs.
 
 from __future__ import print_function
 
-import collections
 import csv
 import json
 import math
 import os
 import sys
-import traceback
 
 _TEAM_CODE = os.path.join(os.environ.get("LEADERBOARD_ROOT", ""), "team_code")
 if _TEAM_CODE not in sys.path:
@@ -48,7 +43,6 @@ from autopilot import AutoPilot  # noqa: E402
 from srunner.scenariomanager.carla_data_provider import CarlaDataProvider  # noqa: E402
 
 from closed_loop import extract, labels, schema  # noqa: E402
-from closed_loop.extract_legacy import ConceptExtractor as LegacyExtractor  # noqa: E402
 from closed_loop.perceive import TruthPerceiver  # noqa: E402
 from closed_loop.scene import SceneLog  # noqa: E402
 
@@ -83,50 +77,6 @@ def get_entry_point():
     return "PDMLabelAgent"
 
 
-class SplitCheck(object):
-    """The old extractor against perceive + concepts_from_scene, tick by tick (M0)."""
-
-    MAX_EXAMPLES = 20
-
-    def __init__(self, path):
-        self.path = path
-        self.ticks = 0
-        self.mismatched_ticks = 0
-        self.by_key = collections.Counter()
-        self.examples = []
-        self.errors = 0
-        self.error_examples = []
-        self.scene_bytes = 0
-
-    def compare(self, tick, new, old):
-        self.ticks += 1
-        bad = extract.raw_diff(new, old)
-        if not bad:
-            return
-        self.mismatched_ticks += 1
-        self.by_key.update(bad)
-        if len(self.examples) < self.MAX_EXAMPLES:
-            self.examples.append({"tick": tick, "keys": {
-                k: [repr(new.get(k, "<missing>")), repr(old.get(k, "<missing>"))] for k in bad}})
-            print("[SplitCheck] tick {} differs in {}".format(tick, bad), flush=True)
-
-    def error(self, tick, exc):
-        self.ticks += 1
-        self.errors += 1
-        if len(self.error_examples) < self.MAX_EXAMPLES:
-            self.error_examples.append({"tick": tick, "error": repr(exc),
-                                        "traceback": traceback.format_exc()})
-            print("[SplitCheck] tick {}: {!r}".format(tick, exc), flush=True)
-
-    def write(self):
-        with open(self.path, "w") as f:
-            json.dump({"ticks": self.ticks, "mismatched_ticks": self.mismatched_ticks,
-                       "errors": self.errors, "mismatches_by_key": dict(self.by_key),
-                       "mean_scene_bytes": self.scene_bytes / max(1, self.ticks - self.errors),
-                       "examples": self.examples, "error_examples": self.error_examples},
-                      f, indent=1)
-
-
 def _fmt(v):
     if v is None:
         return ""
@@ -145,10 +95,8 @@ class PDMLabelAgent(AutoPilot):
         self._save_name = save_name or "route"
         self._log_dir = os.environ.get("CL_LOG_DIR", ".")
         os.makedirs(self._log_dir, exist_ok=True)
-        self._extractor = None
         self._perceiver = None
         self._scene_log = None
-        self._check = None
         self._log_file = None
         self._writer = None
         self._tick = 0
@@ -165,18 +113,11 @@ class PDMLabelAgent(AutoPilot):
         world = CarlaDataProvider.get_world()
         route_wps = [cmap.get_waypoint(t.location) for t, _ in self.org_dense_route_world_coord]
         commands = [opt for _, opt in self.org_dense_route_world_coord]
-        self._extractor = LegacyExtractor(world, cmap, self._vehicle, route_wps, 1.0 / TICK_HZ)
-        self._check = SplitCheck(
-            os.path.join(self._log_dir, "scene_check_{}.json".format(self._save_name)))
-        try:
-            self._perceiver = TruthPerceiver(world, cmap, self._vehicle, route_wps, 1.0 / TICK_HZ,
-                                             commands=commands)
-            self._scene_log = SceneLog(
-                os.path.join(self._log_dir, "scenes_{}.jsonl".format(self._save_name)),
-                self._perceiver.route)
-        except Exception as exc:          # the labels go on without the Scene log
-            self._perceiver = None
-            self._check.error(-1, exc)
+        self._perceiver = TruthPerceiver(world, cmap, self._vehicle, route_wps, 1.0 / TICK_HZ,
+                                         commands=commands)
+        self._scene_log = SceneLog(
+            os.path.join(self._log_dir, "scenes_{}.jsonl".format(self._save_name)),
+            self._perceiver.route)
         path = os.path.join(self._log_dir, "ticks_{}.csv".format(self._save_name))
         self._log_file = open(path, "w", newline="")
         self._writer = csv.writer(self._log_file)
@@ -184,7 +125,7 @@ class PDMLabelAgent(AutoPilot):
             ["tick", "game_time_s", "x", "y", "yaw_deg", "speed_mps", "accel_mps2",
              "route_progress_m", "route_length_m", "throttle", "steer", "brake_control"]
             + ["pdm_" + c for c in PDM_COLUMNS] + schema.NAMES + ["raw_json"])
-        print("[PDMLabelAgent] route {:.0f} m, log {}".format(self._extractor.path.S[-1], path),
+        print("[PDMLabelAgent] route {:.0f} m, log {}".format(self._perceiver.path.S[-1], path),
               flush=True)
 
     def _nearest_scenario(self):
@@ -213,7 +154,7 @@ class PDMLabelAgent(AutoPilot):
 
         control, data = super(PDMLabelAgent, self)._get_control(input_data, plant)
 
-        if self._extractor is None:
+        if self._perceiver is None:
             self._init_log()
         self._log(control, data, scen_type, scen_data, scen_dist)
         return control, data
@@ -232,21 +173,10 @@ class PDMLabelAgent(AutoPilot):
             direction = None if not scen_data[2] else ("right" if scen_data[5] else "left")
         return direction, path_clear
 
-    def _scene_tick(self, raw):
-        """The split path for this tick: log the Scene, compare its concepts with raw."""
-        if self._perceiver is None:
-            return
-        try:
-            scene = self._perceiver.perceive(self._tick, self._timestamp)
-            self._scene_log.write(scene)
-            self._check.compare(self._tick,
-                                extract.concepts_from_scene(scene, self._perceiver.path), raw)
-        except Exception as exc:
-            self._check.error(self._tick, exc)
-
     def _log(self, control, data, scen_type, scen_data, scen_dist):
-        raw = self._extractor.measure()
-        self._scene_tick(raw)
+        scene = self._perceiver.perceive(self._tick, self._timestamp)
+        self._scene_log.write(scene)
+        raw = extract.concepts_from_scene(scene, self._perceiver.path)
         wp = self._waypoint_planner
         i = wp.route_index
         ppm = self.config.points_per_meter
@@ -296,31 +226,14 @@ class PDMLabelAgent(AutoPilot):
             + [json.dumps(raw, default=str)])
         if self._tick % 100 == 0:
             self._log_file.flush()
-        if self._tick % 1000 == 0:
-            self._write_check()
         self._tick += 1
-
-    def _write_check(self):
-        if self._check is None:
-            return
-        if self._scene_log is not None:
-            self._check.scene_bytes = self._scene_log.scene_bytes
-        try:
-            self._check.write()
-        except Exception as exc:
-            print("[SplitCheck] could not write {}: {!r}".format(self._check.path, exc), flush=True)
 
     def destroy(self, results=None):
         if self._log_file is not None:
             self._log_file.close()
             self._log_file = None
-        self._write_check()
-        if self._check is not None:
-            print("[SplitCheck] {} ticks, {} differ, {} errors".format(
-                self._check.ticks, self._check.mismatched_ticks, self._check.errors), flush=True)
         if self._scene_log is not None:
             self._scene_log.close()
             self._scene_log = None
-        self._extractor = None
         self._perceiver = None
         return super(PDMLabelAgent, self).destroy(results)

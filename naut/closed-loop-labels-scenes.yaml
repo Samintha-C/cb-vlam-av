@@ -1,0 +1,122 @@
+# Closed-loop stage 4, Scene logging: the stage-3 label run again, now logging Scenes.
+#
+# Same routes, agent and pod as naut/closed-loop-labels.yaml (the 2026-12-09
+# run, labels/20261209_210812_PST). closed_loop/pdm_label_agent.py now also
+# writes, per route:
+# - scenes_<route>.jsonl: the Scene of every tick (closed_loop/scene.py): ego
+#   state and 3 s of history, every vehicle, pedestrian and prop within 80 m,
+#   lights and stop signs with their stop points, map facts; the route with
+#   its navigation commands on the first line. The taxonomy experiment's arms are computed
+#   from these offline (closed_loop/STAGE4_DESIGN.md).
+# The Scene-log rerun (2026-12-10, labels/20261210_154123_PST) also wrote
+# scene_check_<route>.json, comparing every tick with the pre-split extractor:
+# no difference on any route. That check and the old extractor were deleted
+# afterwards (in git at ed8d1f6), so a rerun of this job writes no
+# scene_check files and the CSV's concepts come from the logged Scene.
+# Afterwards: python closed_loop/scripts/check_scene_log.py <run>
+#   --reference <an earlier label run>.
+#
+# Routes: all 44 of bench2drive220.xml in Town01-05 and Town10HD (see
+# closed-loop-labels.yaml for why these).
+#
+# Sizing (requests == limits), from cbvlam-cl-labels on 2026-12-09 (37 min):
+# - server: peaked at 2.9 GiB of 10 and averaged 1.09 of 2 CPU. RAM down to
+#   8 GiB (36% of the peak), which still holds the 5.9 GiB the pdm-lite job
+#   reached on 2026-12-09.
+# - client: averaged 0.71 of 1 CPU and peaked at 0.28 GiB. The Scene-log rerun ran
+#   the extractor twice and serialized a Scene each tick, so 2 CPU; RAM
+#   unchanged. A rerun now computes the concepts once.
+# Expect about 40-60 min; the deadline allows 6 h. Named apart from
+# cbvlam-cl-labels, which was still on the cluster on 2026-12-10.
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-labels-scenes
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-labels-scenes
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 21600
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-labels-scenes
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      initContainers:
+        - name: carla-server
+          image: carlasim/carla:0.9.15
+          restartPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /home/carla
+              echo "=== $(date -u +%FT%TZ) CarlaUE4.sh -nullrhi (no rendering, no GPU) ===" | tee -a /shared/server.log
+              ./CarlaUE4.sh -nullrhi -nosound -carla-rpc-port=2000 2>&1 | tee -a /shared/server.log
+          resources:
+            requests:
+              cpu: "2"
+              memory: "8Gi"
+            limits:
+              cpu: "2"
+              memory: "8Gi"
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      containers:
+        - name: client
+          image: python:3.7.17-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              # libglib2.0-0: PDM-Lite imports cv2 (via transfuser_utils), and even the
+              # headless OpenCV wheel links libgthread-2.0, which python:3.7-slim lacks.
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates libglib2.0-0
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              exec bash /tmp/cb-vlam-av/closed_loop/scripts/run_routes.sh
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: ROUTE_IDS
+              value: "24841 24211 24781 28035 24784 24224 24294 28048 24816 25854 25896 26393 26435 26456 24206 26950 26990 27515 25378 27494 24785 24795 28087 28093 26406 25300 25951 26944 27529 28099 28111 25857 25381 25955 25318 24759 26956 26966 26396 27506 24240 24340 24330 28154"
+            - name: RUNS
+              value: "pdm_label"
+            - name: OUT_ROOT
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels
+            - name: SERVER_WAIT_S
+              value: "900"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol
+        - name: shared
+          emptyDir:
+            sizeLimit: 5Gi

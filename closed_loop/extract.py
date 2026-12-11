@@ -1,15 +1,15 @@
-"""The 15 concepts' raw measurements, computed from a Scene (taxonomy A0).
+"""The 15 concepts' raw measurements, computed from a Scene (the named-PDM arm).
 
     CARLA world --perceive.TruthPerceiver--> Scene --concepts_from_scene--> raw dict
     raw dict --schema.discretize--> 15 concepts
 
-Until stage 4 this module read the CARLA world directly (ConceptExtractor,
-frozen in extract_legacy.py). The split (STAGE4_DESIGN.md, section 2) moved
-every simulator read into perceive.py; what is left here is a pure function of
-a Scene and the route, so it runs the same live and on logged Scenes. It is
-meant to reproduce the old extractor exactly: same rules, same arithmetic,
-same order of objects, so ties break the same way. pdm_label_agent.py checks
-that on every tick of the M0 label rerun.
+Until stage 4 this module read the CARLA world directly (ConceptExtractor).
+The split (STAGE4_DESIGN.md, section 2) moved every simulator read into
+perceive.py; what is left here is a pure function of a Scene and the route,
+so it runs the same live and on logged Scenes. It reproduces the old
+extractor exactly: same rules, same arithmetic, same order of objects, so ties
+break the same way. The Scene-log rerun checked that on every tick before the
+old extractor was deleted (it is in git at ed8d1f6, as extract_legacy.py).
 
 These are approximate geometric rules, measured against the scenario's dense
 route, not the local planner's queue, so the concepts don't depend on how the
@@ -285,17 +285,24 @@ def concepts_from_scene(scene, path):
     }
 
 
-def raw_diff(a, b):
+def raw_diff(a, b, tol=None):
     """Keys whose values differ between two raw dicts, sorted.
 
-    Exact comparison: NaN equals NaN, and a bool never equals a number. Used to
-    check the split path against the old extractor and against logged values.
+    NaN equals NaN, and a bool never equals a number. By default every value
+    must be identical, which is right whenever both sides ran on the same
+    machine. tol maps a key to the largest float difference allowed for
+    it; the offline replay allows one key, because the cluster's numpy and a
+    laptop's round the same dot product differently in the last bits.
     """
-    def same(x, y):
+    tol = tol or {}
+
+    def same(k, x, y):
         if isinstance(x, bool) or isinstance(y, bool):
             return type(x) is type(y) and x == y
-        if isinstance(x, float) and isinstance(y, float) and math.isnan(x) and math.isnan(y):
-            return True
+        if isinstance(x, float) and isinstance(y, float):
+            if math.isnan(x) or math.isnan(y):
+                return math.isnan(x) and math.isnan(y)
+            return x == y or abs(x - y) <= tol.get(k, 0.0)
         return x == y
     missing = object()
-    return sorted(k for k in set(a) | set(b) if not same(a.get(k, missing), b.get(k, missing)))
+    return sorted(k for k in set(a) | set(b) if not same(k, a.get(k, missing), b.get(k, missing)))

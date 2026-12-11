@@ -18,8 +18,9 @@ its own odometry:
 Later rungs (visible truth, noisy, learned perception) are other perceivers
 that produce the same Scene.
 
-Everything here was moved out of extract.py's ConceptExtractor (now
-extract_legacy.py) without changing what it reads or computes.
+Everything here was moved out of extract.py's old ConceptExtractor without
+changing what it reads or computes (checked on every tick of the Scene-log
+rerun; the old code is in git at ed8d1f6).
 """
 
 import collections
@@ -150,6 +151,7 @@ class TruthPerceiver(object):
             is_junction=[bool(w.is_junction) for w in route_waypoints],
             commands=(None if commands is None
                       else [getattr(c, "name", str(c)) for c in commands]),
+            lanes=[_lane_ids(w) or [None, None] for w in route_waypoints],
             map_name=str(getattr(cmap, "name", "")))
         self.path = self.route.path()
 

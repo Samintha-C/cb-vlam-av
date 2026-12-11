@@ -1,0 +1,131 @@
+# Closed-loop stage 4, render smoke test (for the camera label run): does CARLA render on a cluster GPU, what does a
+# tick cost with a camera rig, and do the sensors' object ids equal actor ids?
+# (closed_loop/STAGE4_DESIGN.md, sections 3, 7 and 9.)
+#
+# One pod, as naut/closed-loop-labels-scenes.yaml, except that the server
+# renders: carlasim/carla:0.9.15 with -RenderOffScreen on one GPU (-nullrhi
+# renders nothing, so camera data needs this). The client runs
+# closed_loop/scripts/render_smoke.py, no Leaderboard: Town10HD, 40 vehicles and
+# 40 walkers, an ego on autopilot with six 1600x900 RGB cameras (about
+# Bench2Drive's rig), an instance-segmentation and a depth camera at the front,
+# and a 64-channel semantic lidar. 100 ticks bare, then 400 with the rig.
+# Output: /sc-rwx-vol/cbvlam/closed_loop/render_smoke/<ts>/summary.json, saved
+# frames every 100 ticks, client.log, server.log (with nvidia-smi at the top).
+#
+# Read summary.json for:
+# - camera_rendered: the front camera image is not one flat colour;
+# - tick_s_no_sensors vs tick_s_with_rig: the rendering cost per tick;
+# - bytes_per_frame: raw, PNG and JPEG sizes, to set the frame rate of the
+#   44-route label job;
+# - ids.*.share_that_are_actor_ids: near 1 means that sensor's id is the actor
+#   id (instance camera in either byte order, semantic lidar); near 0 means
+#   camera visibility needs the depth-camera fallback (rule 1).
+#
+# GPU: graphics-capable cards only (Vulkan rendering), and no fast cards, which
+# would sit under NRP's 40% GPU bound on one rig. Sizing is a first guess, as
+# nothing has rendered on this cluster before: the -nullrhi server peaked at
+# 5.9 GiB and ~1.1 cores (2026-12-09); rendering adds CPU for the render thread
+# and host RAM for the textures, so 4 CPU / 12 GiB. The client decodes two
+# 1600x900 images and a lidar sweep per tick: 2 CPU / 4 GiB. Expect 20-40 min,
+# most of it the 8.9 GB image pull on a fresh node; the deadline allows 2 h.
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-render-smoke
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-render-smoke
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 7200
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-render-smoke
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-GeForce-RTX-3090
+                      - NVIDIA-A10
+                      - NVIDIA-GeForce-RTX-2080-Ti
+                      - NVIDIA-RTX-A5000
+                      - NVIDIA-TITAN-RTX
+      initContainers:
+        - name: carla-server
+          image: carlasim/carla:0.9.15
+          restartPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /home/carla
+              { echo "=== $(date -u +%FT%TZ) nvidia-smi ==="; nvidia-smi || echo "(no nvidia-smi)"; } 2>&1 | tee -a /shared/server.log
+              echo "=== $(date -u +%FT%TZ) CarlaUE4.sh -RenderOffScreen ===" | tee -a /shared/server.log
+              ./CarlaUE4.sh -RenderOffScreen -nosound -carla-rpc-port=2000 2>&1 | tee -a /shared/server.log
+          env:
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: "all"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "12Gi"
+              nvidia.com/gpu: 1
+            limits:
+              cpu: "4"
+              memory: "12Gi"
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      containers:
+        - name: client
+          image: python:3.7.17-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              pip install -q --no-cache-dir "carla==0.9.15" "numpy==1.21.6"
+              OUT=/sc-rwx-vol/cbvlam/closed_loop/render_smoke/$(TZ='America/Los_Angeles' date +%Y%m%d_%H%M%S_%Z)
+              mkdir -p "$OUT"
+              echo "repo $(git -C /tmp/cb-vlam-av rev-parse --short HEAD)" | tee "$OUT/client.log"
+              trap 'cp /shared/server.log "$OUT/server.log" 2>/dev/null || true' EXIT
+              python /tmp/cb-vlam-av/closed_loop/scripts/render_smoke.py "$OUT" 2>&1 | tee -a "$OUT/client.log"
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol
+        - name: shared
+          emptyDir:
+            sizeLimit: 5Gi

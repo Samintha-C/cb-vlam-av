@@ -221,8 +221,8 @@ def test_route_height():
 # --- perceive + extract against stand-in CARLA objects -----------------------
 
 def _stub_carla():
-    """perceive.py (and extract_legacy.py) need carla only for the light-state
-    enum and Location; stub it offline."""
+    """perceive.py needs carla only for the light-state enum and Location;
+    stub it offline."""
     try:
         import carla  # noqa: F401
     except ImportError:
@@ -397,7 +397,7 @@ def test_height_is_measured_from_the_road_not_the_ego():
     assert abs(m["binding_gap_m"] - (50.0 - 2.0 - 2.0)) < 1e-6
 
 
-# ---- stage 4 split: perceive -> Scene -> extract (M0) ----------------------
+# ---- stage 4 split: perceive -> Scene -> extract (Scene logging) -------------------
 
 class _Hero(_Actor):
     """An ego that moves: pose, velocity and acceleration set per tick."""
@@ -515,19 +515,28 @@ def _random_world(rng, n_ticks=420):
     return world, cmap, hero, route, tick, len(plan)
 
 
-def test_split_matches_the_old_extractor_on_random_worlds():
+def test_random_worlds_reach_every_branch_and_round_trip():
+    """Every logged Scene gives back its live concepts, on worlds that reach every branch.
+
+    Until 2026-12-10 this test also compared each tick with the pre-split
+    extractor (extract_legacy.py, in git at ed8d1f6): identical on all 25
+    worlds, as on every tick of the Scene-log rerun.
+    """
+    import json
     _stub_carla()
-    from closed_loop import extract, extract_legacy
+    from closed_loop import extract, scene as scene_mod
     rng = np.random.RandomState(0)
     seen = {"kind": set(), "phase": set(), "light": set(), "served": False, "adj": False}
     for trial in range(25):
         world, cmap, hero, route, tick, n = _random_world(rng)
         tick(0)
-        old = extract_legacy.ConceptExtractor(world, cmap, hero, route, 0.05)
         new = _Measure(world, cmap, hero, route, 0.05)
+        path = scene_mod.route_from_dict(json.loads(scene_mod.dumps(new.perceiver.route))).path()
         for t in range(n):
             tick(t)
-            a, b = new.measure(t), old.measure()
+            a = new.measure(t)
+            logged = scene_mod.scene_from_dict(json.loads(scene_mod.dumps(new.scenes[-1])))
+            b = extract.concepts_from_scene(logged, path)
             diff = extract.raw_diff(a, b)
             assert not diff, (trial, t, {k: (a.get(k), b.get(k)) for k in diff})
             seen["kind"].add(a["binding_kind"])
@@ -623,13 +632,25 @@ def test_check_scene_log_script_replays_a_run():
                 log.write(m.scenes[-1])
                 w.writerow([t, json.dumps(raw, default=str)])
         log.close()
-        with open(os.path.join(d, "scene_check_x.json"), "w") as f:
-            json.dump({"ticks": n, "mismatched_ticks": 0, "errors": 0,
-                       "mismatches_by_key": {}}, f)
         r = check_scene_log.check_route(d, ref_dir=d)
         assert r["replay"] == {"scenes": n, "missing": 0, "extra": 0, "duplicate": 0,
-                               "mismatched": 0, "by_key": {}}, r
+                               "mismatched": 0, "slots_mismatched": 0, "float_noise": 0,
+                               "by_key": {}}, r
         assert r["reference"]["identical"] == n, r
+        # last-bit float noise (another machine's numpy) is counted but passes;
+        # a real change is a mismatch, and here it also moves a slot
+        rows = list(csv.reader(open(os.path.join(d, "ticks_x.csv"))))
+        noisy = [row[:] for row in rows]
+        for t, shift in ((1, 1e-15), (2, 2.0)):
+            raw = json.loads(noisy[t + 1][1])
+            raw["lateral_offset_m"] += shift
+            noisy[t + 1][1] = json.dumps(raw)
+        with open(os.path.join(d, "ticks_x.csv"), "w", newline="") as f:
+            csv.writer(f).writerows(noisy)
+        rep = check_scene_log.check_route(d)["replay"]
+        assert (rep["float_noise"], rep["mismatched"], rep["slots_mismatched"]) == (1, 1, 1), rep
+        with open(os.path.join(d, "ticks_x.csv"), "w", newline="") as f:
+            csv.writer(f).writerows(rows)
         # the route only passes once the evaluator's exit code says it finished
         assert r["exit_code"] is None and not check_scene_log.route_ok(r)
         with open(os.path.join(d, "exit_code"), "w") as f:
@@ -646,6 +667,20 @@ def test_check_scene_log_script_replays_a_run():
         assert r["replay"]["extra"] == 1, r
     finally:
         shutil.rmtree(tmp)
+
+
+def test_raw_diff_tolerance():
+    """raw_diff is exact by default; tol relaxes only the finite floats it names."""
+    from closed_loop import extract
+    inf, nan = float("inf"), float("nan")
+    a = {"x": 1.0, "y": 2.0, "inf": inf, "nan": nan, "b": True, "s": "red", "i": 0}
+    assert extract.raw_diff(a, dict(a)) == []
+    assert extract.raw_diff(a, dict(a, x=1.0 + 1e-15)) == ["x"]
+    assert extract.raw_diff(a, dict(a, x=1.0 + 1e-15), tol={"x": 1e-9}) == []
+    assert extract.raw_diff(a, dict(a, y=2.0 + 1e-15), tol={"x": 1e-9}) == ["y"]
+    assert extract.raw_diff(a, dict(a, x=1.1), tol={"x": 1e-9}) == ["x"]
+    assert extract.raw_diff(a, dict(a, nan=0.0), tol={"nan": 1e9}) == ["nan"]
+    assert extract.raw_diff(a, dict(a, b=1), tol={"b": 1e9}) == ["b"]
 
 
 def test_scene_object_fields():
