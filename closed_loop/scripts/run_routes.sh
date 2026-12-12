@@ -3,7 +3,8 @@
 # naut/closed-loop-pdm-lite.yaml).
 #
 # Runs in a python:3.7 container next to a CARLA 0.9.15 server container that was
-# started with -nullrhi (no rendering, no GPU). It installs the Leaderboard
+# started with -nullrhi (no rendering, no GPU), or with -RenderOffScreen on a GPU
+# for the camera label run (CL_CAMERAS=1, naut/closed-loop-labels-camera.yaml). It installs the Leaderboard
 # client, then runs every route in $ROUTE_IDS once per entry in $RUNS. A run is a
 # config in closed_loop/configs/<run>.json; its "agent" key picks the agent:
 #   "concept"  (default) closed_loop/concept_rule_agent.py

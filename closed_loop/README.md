@@ -87,8 +87,12 @@ CARLA state -> perceive.py -> Scene -> extract.py -> raw measurements
 | `taxonomy_train.py` | the taxonomy experiment's heads (linear, MLP, group and scalar budgets) on every split; out-of-fold predictions and fold heads (`python -m closed_loop.taxonomy_train <taxonomy build> <out>`) |
 | `taxonomy_gates.py` | the taxonomy experiment's metrics, paired route bootstrap and the four gates; writes `REPORT.md` (`python -m closed_loop.taxonomy_gates <run> <taxonomy build>`) |
 | `world_edits.py` | Scene edits, slot edits and slot-world agreement on the trained fold heads (`python -m closed_loop.world_edits <run> <taxonomy build> <label run>`) |
+| `predictor_data.py` | the concept predictor's table: per kept tick, labels on the full and the visible Scene (rule 1: only what a sensor hit), PDM-Lite's labels, distances, odometry, the taxonomy experiment's folds (`python -m closed_loop.predictor_data <run> <out>`) |
+| `camera_visibility.py` | rule 1 for a camera: the pixels a depth image gives each object, light head and stop sign (a pixel counts if the surface it shows lies inside the box); numpy only, used by the label agent |
+| `encode_frames.py` | a frozen DINOv2 over the camera label run's frames: class and region tokens per camera, cached per route (GPU; `python -m closed_loop.encode_frames <run> <out>`) |
+| `concept_predictor.py` | the direct concept predictor: a head per concept on the cached tokens, route/family/town folds, out-of-fold slot probabilities, per-concept accuracy by distance band (`python -m closed_loop.concept_predictor <table> <tokens> <out>`) |
 | `concept_rule_agent.py` | the Leaderboard agent; per-tick CSV log |
-| `run_b2d.py` | Bench2Drive's evaluator, connecting to an already-running server instead of launching one |
+| `run_b2d.py` | Bench2Drive's evaluator, connecting to an already-running server instead of launching one; with `CL_CAMERAS=1`, rendering on and a depth camera allowed |
 | `configs/*.json` | one per run: the agent (`concept`, `pdm_lite` or `pdm_label`) and any intervention |
 | `scripts/run_routes.sh` | what the cluster jobs run: routes × runs on the harness |
 | `scripts/check_scene_log.py` | after a label run: an offline replay of every logged Scene against the CSV, Scene log sizes |
@@ -97,6 +101,7 @@ CARLA state -> perceive.py -> Scene -> extract.py -> raw measurements
 | `scripts/summarize_runs.py` | per route and run: scores, concept coverage, override effect, the paired comparison with the baseline, PDM-Lite's published result |
 | `tests/test_offline.py` | CARLA-free checks (`python closed_loop/tests/test_offline.py`) |
 | `tests/test_taxonomy.py` | stage 4's taxonomy experiment code: fallbacks on hand-built Scenes, layouts, the group-lasso order, bootstrap verdicts, world edits, a tiny training run |
+| `tests/test_predictor.py` | the concept predictor: visible-Scene labels, the clip window, a fake camera run through the table builder, the trainer on synthetic features, region pooling |
 
 ## The harness
 Bench2Drive as forked in carla_garage (`autonomousvision/carla_garage`, branch
@@ -257,4 +262,12 @@ on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
    `scripts/calibration_check.py` confirmed fold-local tuning would pick
    others, so gates involving named-rules are exploratory until they are calibrated
    on other routes.
+
+   The camera label run (built 2026-12-12, not run yet):
+   `naut/closed-loop-labels-camera.yaml` reruns the 44 routes on a GPU with
+   SimLingo's front camera and a depth camera at the same pose (`CL_CAMERAS=1`).
+   Every 5th tick it saves the frames and fills the Scene's `visible` from the
+   depth image (`camera_visibility.py`), since the render smoke test found the
+   instance camera's ids aren't actor ids. `naut/closed-loop-labels-camera-check.yaml`
+   runs it on 4 routes first. STAGE4_DESIGN.md, sections 3 and 7.
 5. VLA backbone.

@@ -22,6 +22,17 @@ scripts/check_scene_log.py checks that the log reproduces the CSV's concepts.
 pre-split extractor and found no difference on any tick; that extractor,
 extract_legacy.py, was deleted afterwards and is in git at ed8d1f6.)
 
+The camera label run (CL_CAMERAS=1, naut/closed-loop-labels-camera.yaml) adds
+SimLingo's front camera (FRONT: its mount, image size and field of view, from
+team_code/config_simlingo.py) and a depth camera at the same pose. Every
+SAVE_EVERY-th tick it saves, in $CL_LOG_DIR/frames/<tick>/:
+- simlingo_front.jpg, the image the concept predictor reads;
+- simlingo_front_depth.png, the depth camera's packed depth (lossless);
+- camera.json, the camera's pose in the world and its image size and field of view;
+and fills that tick's Scene.visible with the pixels the camera gives each
+object, light and stop sign (camera_visibility.py), so the labels can be
+computed on what the camera sees (rule 1, STAGE4_DESIGN.md section 3).
+
 Needs PDM-Lite's team_code on sys.path (run_routes.sh adds it) and
 IS_BENCH2DRIVE=1, as for the plain pdm_lite runs.
 """
@@ -34,6 +45,10 @@ import math
 import os
 import sys
 
+import carla
+import cv2
+import numpy as np
+
 _TEAM_CODE = os.path.join(os.environ.get("LEADERBOARD_ROOT", ""), "team_code")
 if _TEAM_CODE not in sys.path:
     sys.path.insert(0, _TEAM_CODE)
@@ -42,11 +57,16 @@ from agents.navigation.local_planner import RoadOption  # noqa: E402
 from autopilot import AutoPilot  # noqa: E402
 from srunner.scenariomanager.carla_data_provider import CarlaDataProvider  # noqa: E402
 
-from closed_loop import extract, labels, schema  # noqa: E402
+from closed_loop import camera_visibility, extract, labels, schema  # noqa: E402
 from closed_loop.perceive import TruthPerceiver  # noqa: E402
 from closed_loop.scene import SceneLog  # noqa: E402
 
 TICK_HZ = 20.0
+CAMERAS = os.environ.get("CL_CAMERAS") == "1"
+CAMERA_ID = "simlingo_front"
+FRONT = dict(x=-1.5, y=0.0, z=2.0, roll=0.0, pitch=0.0, yaw=0.0, width=1024, height=512, fov=110)
+SAVE_EVERY = 5              # ticks: 4 Hz, SimLingo's own data_save_freq
+SIGN_MATCH_M = 4.0          # a stop sign's mesh: a level object named stop, within this of its actor
 
 PDM_COLUMNS = [
     "target_speed_mps",   # PDM-Lite's target after every reduction
@@ -102,9 +122,26 @@ class PDMLabelAgent(AutoPilot):
         self._tick = 0
         self._timestamp = None
         self._last_obstacle = ""
+        self._input = None
+        self._mount = np.array(carla.Transform(
+            carla.Location(x=FRONT["x"], y=FRONT["y"], z=FRONT["z"]),
+            carla.Rotation(roll=FRONT["roll"], pitch=FRONT["pitch"], yaw=FRONT["yaw"])).get_matrix())
+        self._light_boxes = {}          # light id -> its heads' boxes (lights don't move)
+        self._light_offset_m = 0.0      # farthest head from its light actor, a check on the boxes
+        self._level_signs = None        # every level object tagged as a traffic sign
+        self._sign_boxes = {}           # stop sign id -> its sign's box, or none
+        self._used_signs = set()        # level objects already given to a stop sign
+
+    def sensors(self):
+        specs = super(PDMLabelAgent, self).sensors()
+        if CAMERAS:
+            specs += [dict(FRONT, type="sensor.camera.rgb", id=CAMERA_ID),
+                      dict(FRONT, type="sensor.camera.depth", id=CAMERA_ID + "_depth")]
+        return specs
 
     def run_step(self, input_data, timestamp, sensors=None, plant=False):
         self._timestamp = timestamp
+        self._input = input_data
         return super(PDMLabelAgent, self).run_step(input_data, timestamp, sensors, plant)
 
     # ------------------------------------------------------------------
@@ -173,8 +210,85 @@ class PDMLabelAgent(AutoPilot):
             direction = None if not scen_data[2] else ("right" if scen_data[5] else "left")
         return direction, path_clear
 
+    def _heads(self, light_id):
+        """The boxes around a traffic light's heads, as camera_visibility boxes."""
+        if light_id not in self._light_boxes:
+            tl = CarlaDataProvider.get_world().get_actor(light_id)
+            heads = tl.get_light_boxes()       # in world coordinates
+            self._light_boxes[light_id] = [camera_visibility.box(
+                light_id, np.array(carla.Transform(bb.location, bb.rotation).get_matrix()),
+                (bb.extent.x, bb.extent.y, bb.extent.z)) for bb in heads]
+            loc = tl.get_location()
+            self._light_offset_m = max([self._light_offset_m] + [bb.location.distance(loc) for bb in heads])
+        return self._light_boxes[light_id]
+
+    def _sign(self, sign_id):
+        """The box of a stop sign's own mesh: the nearest level object tagged as a
+        traffic sign whose name says stop, within SIGN_MATCH_M of the sign actor
+        and not already given to another stop sign (the tag alone also covers
+        speed-limit and yield signs). None if there is no such object (a sign
+        painted on the road, or mesh names without "stop"), and then the sign is
+        never seen. Prints the match, or the nearest sign objects, once per sign."""
+        if sign_id not in self._sign_boxes:
+            world = CarlaDataProvider.get_world()
+            if self._level_signs is None:
+                self._level_signs = world.get_environment_objects(carla.CityObjectLabel.TrafficSigns)
+            loc = world.get_actor(sign_id).get_location()
+            near = sorted((math.hypot(o.bounding_box.location.x - loc.x, o.bounding_box.location.y - loc.y), k)
+                          for k, o in enumerate(self._level_signs))
+            match = [(d, k) for d, k in near if d <= SIGN_MATCH_M
+                     and "stop" in self._level_signs[k].name.lower()
+                     and self._level_signs[k].id not in self._used_signs]
+            boxes = []
+            if match:
+                o = self._level_signs[match[0][1]]
+                self._used_signs.add(o.id)
+                bb = o.bounding_box                # in world coordinates
+                boxes = [camera_visibility.box(
+                    sign_id, np.array(carla.Transform(bb.location, bb.rotation).get_matrix()),
+                    (bb.extent.x, bb.extent.y, bb.extent.z))]
+                print("[PDMLabelAgent] stop sign {}: {} at {:.1f} m".format(sign_id, o.name, match[0][0]),
+                      flush=True)
+            else:
+                print("[PDMLabelAgent] stop sign {}: no sign object named stop within {} m, never seen "
+                      "(nearest: {})".format(sign_id, SIGN_MATCH_M, ", ".join(
+                          "{} at {:.1f} m".format(self._level_signs[k].name, d) for d, k in near[:3])),
+                      flush=True)
+            self._sign_boxes[sign_id] = boxes
+        return self._sign_boxes[sign_id]
+
+    def _save_frame(self, scene):
+        """Save this tick's camera images and return its Scene's visibility record:
+        the camera pixels each object, light and stop sign got."""
+        rgb = self._input[CAMERA_ID][1]
+        depth = self._input[CAMERA_ID + "_depth"][1]
+        camera_to_world = np.array(self._vehicle.get_transform().get_matrix()) @ self._mount
+        boxes = []
+        for a in CarlaDataProvider.get_world().get_actors([o.id for o in scene.objects]):
+            bb = a.bounding_box
+            m = np.array(a.get_transform().get_matrix()) @ np.array(
+                carla.Transform(bb.location, bb.rotation).get_matrix())
+            boxes.append(camera_visibility.box(a.id, m, (bb.extent.x, bb.extent.y, bb.extent.z),
+                                               camera_visibility.FLOOR_CUT_M))
+        for light in scene.lights:
+            boxes += self._heads(light.id)
+        for sign in scene.stop_signs:
+            boxes += self._sign(sign.id)
+        seen = camera_visibility.visible_pixels(camera_visibility.decode_depth(depth), camera_to_world,
+                                                FRONT["fov"], boxes)
+        d = os.path.join(self._log_dir, "frames", str(self._tick))
+        os.makedirs(d, exist_ok=True)
+        cv2.imwrite(os.path.join(d, CAMERA_ID + ".jpg"), np.ascontiguousarray(rgb[..., :3]))   # BGRA -> BGR
+        cv2.imwrite(os.path.join(d, CAMERA_ID + "_depth.png"), np.ascontiguousarray(depth[..., :3]))
+        with open(os.path.join(d, "camera.json"), "w") as f:
+            json.dump({"camera_to_world": camera_to_world.tolist(), "width": FRONT["width"],
+                       "height": FRONT["height"], "fov": FRONT["fov"]}, f)
+        return {"camera": [[int(k), int(n)] for k, n in sorted(seen.items())]}
+
     def _log(self, control, data, scen_type, scen_data, scen_dist):
         scene = self._perceiver.perceive(self._tick, self._timestamp)
+        if CAMERAS and self._tick % SAVE_EVERY == 0:
+            scene.visible = self._save_frame(scene)
         self._scene_log.write(scene)
         raw = extract.concepts_from_scene(scene, self._perceiver.path)
         wp = self._waypoint_planner
@@ -229,6 +343,13 @@ class PDMLabelAgent(AutoPilot):
         self._tick += 1
 
     def destroy(self, results=None):
+        if CAMERAS:
+            print("[PDMLabelAgent] light boxes: {} lights, heads within {:.1f} m of their light "
+                  "(more than ~15 m would mean the boxes aren't in world coordinates)".format(
+                      len(self._light_boxes), self._light_offset_m), flush=True)
+            print("[PDMLabelAgent] stop signs: {} with a sign box, {} without (never seen)".format(
+                sum(1 for b in self._sign_boxes.values() if b),
+                sum(1 for b in self._sign_boxes.values() if not b)), flush=True)
         if self._log_file is not None:
             self._log_file.close()
             self._log_file = None

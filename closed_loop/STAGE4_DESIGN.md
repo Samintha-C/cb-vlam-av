@@ -1,6 +1,6 @@
 # Stage 4: concepts from sensors (design draft, 2026-12-10)
 
-Status: a draft for discussion. Scene logging is built and run. The offline taxonomy experiment is built (2026-12-10); its full run is pending.
+Status: a draft for discussion. Scene logging is built and run. The offline taxonomy experiment is built (2026-12-10) and its full run finished on 2026-12-11 (`outputs/closed_loop/taxonomy/20261210_154123_PST/runs/full_v1/REPORT.md`). The concept predictor's offline pieces are built (2026-12-11, section 7). The render smoke test ran on 2026-12-11, and the camera label run is built (2026-12-12, SimLingo's front camera; sections 3 and 7) but has not run.
 Items marked **(open)** need a decision from Samintha.
 
 Revised 2026-12-10, the same day. The first draft made every concept
@@ -130,6 +130,60 @@ The labels on the full Scene are kept as well, and the number of ticks where
 a concept's full and visible labels differ is reported per concept. That
 number is how much the car can't know.
 
+**As built (`predictor_data.py`, 2026-12-11).** A Scene with saved frames
+carries `visible`: per modality, [actor id, count] pairs (the camera label run
+will fill it; nothing does yet). An actor is seen with at least 20 pixels or 3
+lidar points (the render smoke test's values, provisional). The predictor sees
+a short clip, the tick's frame and the frame 0.5 s earlier, so an actor counts
+as visible on a tick if either of those frames shows it. Changed
+(2026-12-12, Codex review): an actor counts as visible on a tick only if the
+tick's own frame shows it, since an actor seen only 0.5 s earlier brings its
+current position and speed, which no frame shows, into the label. The earlier
+frame gives motion, not objects. The table stores each
+tick's two frames, and the predictor reads exactly those, so a label never
+rests on a frame the predictor doesn't get. Lights and stop signs are filtered by the same ids as
+actors, but the render smoke test checks only vehicle and pedestrian ids;
+whether a traffic light's or stop sign's sensor id equals its Scene id is
+unchecked **(open)**. The table build counts, per sensor and kind (objects,
+lights, stop signs), the Scene ids a sensor ever saw, and stops if a kind is
+in the Scene but never seen on any route, since then its ids can't match. It
+lists, without stopping, each route where a kind is present but never seen:
+that can be a route whose lights all stay out of view, or ids that match on
+some routes and not others. Labels are
+named-rules' definitions on the visible Scene, the only ones that can be
+recomputed on a changed Scene.
+
+**As built: the camera label run (2026-12-12).** The render smoke test
+(2026-12-11, `reports/cluster/2026-12-12.md`) found that semantic-lidar ids are
+actor ids (93% of hits; the rest is id 0, not an actor), but the
+instance-segmentation camera's ids are not (0%, in both byte orders). So
+camera visibility uses the depth fallback (`camera_visibility.py`): a depth
+camera sits at the RGB camera's pose, each pixel's depth places the surface it
+shows at a point in the world, and the pixel counts for an object if that point
+lies inside the object's 3D box. A hidden object gets no pixels, because the
+depth there belongs to the nearer surface. The boxes are:
+- vehicles, pedestrians and props: the actor's bounding box, grown by 0.1 m,
+  without its bottom 0.15 m (the road under it);
+- lights: the boxes around the light heads (`TrafficLight.get_light_boxes`);
+- stop signs: the sign itself, the nearest level object tagged as a traffic
+  sign whose name says stop (within 4 m of the sign actor, one object per sign;
+  the tag alone also covers speed-limit and yield signs). Whether CARLA's mesh
+  names say stop is unchecked: the agent prints each match, and a run where none
+  match fails the table build's coverage stop. A first version counted the road around the stop line,
+  but seeing that road is not seeing the sign (Codex review, 2026-12-12). A
+  stop sign without such a box (one painted only on the road) is never seen,
+  and the agent logs how many there are per route.
+
+The ids are the Scene's own by construction, so the id question above is
+settled for the camera. The table build's coverage stop stays as a check on
+the boxes (a kind present but never seen would mean, for example, light boxes
+in the wrong frame), and the label agent logs, per route, how far the light
+heads are from their lights. A 4-route check job
+(`naut/closed-loop-labels-camera-check.yaml`) runs first: the camera code has
+only run against synthetic depth images, and two small cameras may leave the
+GPU under NRP's 40% floor. The first run records the camera only (decision
+2 below: SimLingo is camera-only), so its lidar and both labels stay empty.
+
 **Rule 2: a PDM-Lite label is allowed if its evidence is in the sensors.**
 Four concepts come from PDM-Lite's internals (section 4). Each also has a
 fallback definition computed from the Scene (section 4), and the taxonomy experiment carries both
@@ -154,6 +208,16 @@ both hold:
   on those ticks.
 
 Otherwise the fallback definition replaces it, or the concept is dropped.
+
+**As built (2026-12-11): not yet.** The predictor's table keeps named-PDM's
+labels, without the route's own lane changes, for this check. Until the check
+exists, the predictor isn't trained on them. How to tell that a label's
+evidence is invisible is **(open)**. The fallback definitions on the visible
+Scene could stand in: no blocking obstacle (`bypass_required`), no forecast
+junction conflict (`junction_yield`). The table already has them. But they
+are narrower than the wording above. A visible vehicle on a crossing path
+that the straight-line forecast misses would count as invisible evidence, and
+a predictor that rightly reads it would then look like it reads the script.
 
 **Rule 3: truth reaches the deployed side only as a deliberate intervention.**
 At test time the privileged side still runs, but only to:
@@ -463,8 +527,19 @@ renders nothing). On each saved tick it logs:
 - the sensor frames: cameras, and lidar if decision 2 keeps it;
 - visibility: the actor ids each sensor hit (rule 1).
 
-Frames are saved at a reduced rate, set from a smoke run's measured size
-**(open)**. An alternative is Bench2Drive's public dataset, which has camera
+**As built (2026-12-12, `naut/closed-loop-labels-camera.yaml`).** The camera is
+SimLingo's front camera (1024 x 512, 110 degrees, 1.5 m behind the car's centre
+and 2 m up, from its `team_code/config_simlingo.py`), so the frames can later
+go to SimLingo itself, and visibility is measured with the camera the
+predictor reads. A depth camera sits at the same pose. Every 5th tick (4 Hz,
+SimLingo's own saving rate) the label agent writes
+`<route>/pdm_label/frames/<tick>/` (`simlingo_front.jpg`,
+`simlingo_front_depth.png`, `camera.json` with the camera's pose) and fills that
+tick's `Scene.visible`. `run_b2d.py` turns rendering on and lets the harness
+accept the depth camera, which its sensor check otherwise refuses. A front
+camera can't see beside or behind the car, so concepts about those places
+(whether the target lane is free) will mostly be "nothing there" in the
+visible labels; how many is measured once the run is in. An alternative is Bench2Drive's public dataset, which has camera
 frames and per-frame annotations. Whether those annotations can rebuild a
 Scene is unchecked, and its expert is not PDM-Lite, so the four PDM-sourced
 labels would be missing **(open)**.
@@ -504,6 +579,46 @@ comparison is on per-concept accuracy, driving score, edit obedience and the
 rate of impossible concept combinations. A driving VLA trained in CARLA
 could serve as the direct form's encoder **(open; weights and license not
 checked)**.
+
+**As built: the direct form (2026-12-11).** Nothing has run on images yet;
+the camera label run doesn't exist.
+- `encode_frames.py` runs DINOv2-base once over every frame (SimLingo's
+  1024 x 512 camera, resized to 1008 x 504; 896 x 504 when the rig was
+  Bench2Drive's six cameras) and caches, per camera, the class token and the patch tokens
+  averaged over a 2 x 4 grid of image regions. Each cache records what it
+  was made from (model and revision, image size, grid, cameras, every
+  frame's name and size), and a cache that doesn't match is not reused.
+- `concept_predictor.py` trains one head per concept, linear or one hidden
+  layer, on the tick's tokens, the tokens of the frame 0.5 s earlier, and
+  the odometry block (ego speed, acceleration, 3 s of speed and heading
+  history). Losses follow the slot type as above. Each head keeps the weight
+  decay and epoch with its lowest loss on the validation fold.
+- It scores every tick out of fold (route, family and town folds, as the
+  taxonomy experiment), per concept: accuracy, balanced accuracy, the
+  majority share, within one bin for ordinals, split by the distance to the
+  concept's referent on the full Scene (the binding object, the stop line,
+  the stop sign, the lead, the nearest pedestrian or cyclist in the conflict
+  zone, or the obstacle to bypass), against the training labels and against
+  the full Scene's. It also reports the share of ticks with impossible
+  concept combinations.
+- The predictor's labels leave out the route's own lane changes, since
+  navigation is not its input: `lane_change_required` is the bypass side
+  only, and `target_lane_free` applies only to a bypass. Whether the lane
+  the route changes into is free is not learned yet **(open)**.
+
+Checks on the Scene-log rerun, which has no frames:
+- The table's full-Scene labels equal named-rules', and its folds and
+  targets the taxonomy experiment's, on all 18,730 ticks. Its PDM-Lite
+  labels equal named-PDM's except on the 685 ticks where the route's own
+  lane change was removed (only `lane_change_required` and
+  `target_lane_free` change).
+- With the object list standing in for image features, linear heads
+  reach 0.96-0.99 accuracy on most concepts when ticks are held out at
+  random (neighbouring ticks leak), and far less on held-out routes: the
+  heads latch onto route-specific patterns, and validation then prefers so
+  much weight decay that sharp thresholds blur (`dist_to_stop_line` swaps
+  its 0-2 m and 2-5 m bins). Expect the same with image features; more
+  routes is the main remedy (section 8).
 
 A VLM queried at a low rate for rare context (an emergency vehicle, police
 directing traffic, a construction zone) is a later extension.
@@ -586,8 +701,10 @@ sees but no class matches becomes an unknown obstacle.
 - **Rendering.** CARLA's rendered images are not real camera images, so the concept-predictor experiment
   measures predictability in simulation only.
 - **Towns.** The label routes cover Town01-05 and Town10HD only, so Town12/13
-  generalisation is untested. Whether the server image has those towns is
-  still open.
+  generalisation is untested. The server image (`carlasim/carla:0.9.15`) has
+  only those six towns, which is why every label run uses 44 of Bench2Drive's
+  220 routes. More routes need CARLA's additional-maps package in the server,
+  new routes in these towns, or Bench2Drive's dataset.
 
 ## 9. Build list
 
@@ -614,7 +731,7 @@ sees but no class matches becomes an unknown obstacle.
   agent now computes the CSV's concepts from the Scene it logs, and the
   random-world test checks the log round trip instead.
 
-**Taxonomy experiment, offline** (built 2026-12-10; the full grid not yet run):
+**Taxonomy experiment, offline** (built 2026-12-10; the full grid ran on 2026-12-11):
 - Done: the fallback definitions, with their agreement against PDM-Lite
   (section 4); `taxonomies.py` (nav-only, named-PDM, named-rules, object list, object list + PDM, random projection, attribute bank, object list + PDM internals); `taxonomy_data.py`
   (features, targets, route, family and town folds); `taxonomy_train.py` (linear,
@@ -623,8 +740,8 @@ sees but no class matches becomes an unknown obstacle.
   `world_edits.py` (world edits, slot edits, slot-world agreement for named-rules
   and the attribute bank on the same ticks, the attribute-bank gate's two edit parts); `tests/test_taxonomy.py`. These live in their own modules,
   not in `train_head.py`, which stays stage 3's trainer.
-- The full grid runs on the cluster, one pod per arm
-  (`naut/closed-loop-taxonomy.yaml`).
+- The full grid ran on the cluster, one pod per arm
+  (`naut/closed-loop-taxonomy.yaml`, 2026-12-11; `REPORT.md` in `runs/full_v1`).
 - Not built yet: the set encoder for the object set and the object set + PDM internals.
 - The attribute-bank gate's edit parts compare the attribute bank and named-rules on each budgeted head. The two one-sided
   world edits (lead closer: not faster; lead removed: not slower) pass for
@@ -640,15 +757,38 @@ sees but no class matches becomes an unknown obstacle.
   with paired world edits on a subset.
 
 **Camera label run, paired sensor data** (can run beside the taxonomy experiment):
-- A GPU smoke run: confirm `-RenderOffScreen` works in the server image,
-  measure frame size and speed, and check the visibility ids against actor
-  ids.
-- The sensor config, a visibility field in the Scene log, the visible-Scene
-  label function, and the 44-route GPU label job.
+- Done (2026-12-11): the GPU smoke run (`naut/closed-loop-render-smoke.yaml`):
+  rendering works, the full Bench2Drive-like rig costs about 5x per tick,
+  lidar ids are actor ids, instance-camera ids are not.
+- Done (2026-12-11): the visibility field (`Scene.visible`) and the
+  visible-Scene labels (`predictor_data.py`, section 3).
+- Built (2026-12-12), not run: SimLingo's front camera and a depth camera in
+  the label agent, depth-based visibility (`camera_visibility.py`), the frame
+  layout `encode_frames.py` expects, camera-only records in the table build,
+  a 4-route check job and the 44-route GPU label job
+  (`naut/closed-loop-labels-camera-check.yaml`, `naut/closed-loop-labels-camera.yaml`).
+  Two Codex passes (2026-12-12) found:
+  - stop signs counted from the road around the stop line (fixed: the sign's
+    own mesh, matched by name, one per sign);
+  - GPU use unmeasured (the check job measures it);
+  - visibility from the clip's earlier frame put state no frame shows into the
+    labels (fixed: the tick's own frame only);
+  - the encoder's revision was a branch name (fixed: pinned to a commit).
 
-**Concept predictor, offline:** the direct predictor; per-concept accuracy; rule 2's
-check; offline head accuracy with predicted concepts; test-time
-interventions.
+**Concept predictor, offline:** done (2026-12-11): the direct predictor
+(`encode_frames.py`, `concept_predictor.py`) and per-concept accuracy
+(measurement 1), with `tests/test_predictor.py`. Two Codex adversarial
+passes (2026-12-11) found:
+- the PDM-Lite labels carried the route's own lane changes;
+- PDM-Lite labels could be trained on without rule 2's check;
+- the pedestrian and bypass distance bands used the binding object's distance;
+- sensor ids were trusted;
+- visible labels used frames the predictor never got;
+- encoder caches could be reused when stale.
+All six are fixed, except that a partial id mismatch is only listed,
+not stopped (section 3). Not built: rule 2's check,
+offline head accuracy with predicted concepts, test-time interventions, and
+the cluster jobs for the encoder and the trainer.
 
 **Concept predictor, closed loop:** the predictor and head drive the held-out routes, with
 interventions and edits on a subset.
@@ -660,7 +800,12 @@ interventions and edits on a subset.
    ablation.
 2. Sensors: log cameras and lidar in the camera label run (proposed, since logging both
    costs little); train the predictor on cameras first, and add lidar as the
-   ablation that shows what range sensing buys.
+   ablation that shows what range sensing buys. Decided for the first run
+   (2026-12-12): SimLingo's front camera only, since the labels should cover
+   what the predictor's own camera sees and SimLingo is camera-only. Other
+   backbones' cameras (AutoVLA's three front cameras, six surround cameras)
+   are added when a backbone that needs them is in use; a rerun costs a few
+   hours.
 3. Paired data: our own GPU label run (proposed) or Bench2Drive's dataset.
 4. Predictor form: direct per-concept heads on a frozen encoder first
    (proposed), the modular form as the comparison. Which encoder.

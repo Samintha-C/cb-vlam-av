@@ -8,17 +8,25 @@ method: connect to --host/--port, set synchronous mode at 20 Hz with rendering
 off, start the Traffic Manager. Everything else (routes, scenarios, scoring, the
 results JSON, the recorder) is the harness's code unchanged.
 
+With CL_CAMERAS=1 (the camera label run, closed_loop/pdm_label_agent.py) the
+world renders, and the harness accepts one depth camera, set up like its RGB
+cameras: its sensor check allows only the challenge's sensors, and the label
+agent needs depth at its camera to tell what the camera sees.
+
 Usage: same arguments as leaderboard/leaderboard/leaderboard_evaluator.py.
 """
 
 from __future__ import print_function
 
+import os
 import time
 
 import carla
+import leaderboard.autoagents.agent_wrapper as aw
 import leaderboard.leaderboard_evaluator as lbe
 
 CONNECT_DEADLINE_S = 300.0
+CAMERAS = os.environ.get("CL_CAMERAS") == "1"
 
 
 def _connect_to_running_server(self, args):
@@ -30,7 +38,7 @@ def _connect_to_running_server(self, args):
             client.set_timeout(client_timeout)
             settings = carla.WorldSettings(
                 synchronous_mode=True,
-                no_rendering_mode=True,
+                no_rendering_mode=not CAMERAS,
                 fixed_delta_seconds=1.0 / self.frame_rate,
                 deterministic_ragdolls=True,
                 spectator_as_ego=False)
@@ -52,6 +60,19 @@ def _connect_to_running_server(self, args):
 
 
 lbe.LeaderboardEvaluator._setup_simulation = _connect_to_running_server
+
+if CAMERAS:
+    _preprocess = aw.AgentWrapper._preprocess_sensor_spec
+
+    def _preprocess_depth_too(self, sensor_spec):
+        if sensor_spec["type"] != "sensor.camera.depth":
+            return _preprocess(self, sensor_spec)
+        _, id_, transform, attributes = _preprocess(self, dict(sensor_spec, type="sensor.camera.rgb"))
+        return sensor_spec["type"], id_, transform, attributes
+
+    aw.SENSORS_LIMITS["sensor.camera.depth"] = 1     # ALLOWED_SENSORS is a view of its keys
+    lbe.sensors_to_icons["sensor.camera.depth"] = "carla_camera"
+    aw.AgentWrapper._preprocess_sensor_spec = _preprocess_depth_too
 
 if __name__ == "__main__":
     lbe.main()

@@ -160,6 +160,10 @@ class Scene:
     stop_signs: List[StopSign] = field(default_factory=list)
     history: History = field(default_factory=History)
     version: int = SCENE_VERSION
+    visible: Optional[dict] = None
+    # rendered sensors, camera label run only (rule 1, predictor_data.py):
+    # {"camera": [[actor id, pixels], ...], "lidar": [[actor id, points], ...]};
+    # None on ticks without saved frames and in every earlier log
 
 
 @dataclass
@@ -189,7 +193,8 @@ def scene_from_dict(d):
         objects=[Obj(**o) for o in d["objects"]],
         lights=[Light(**l) for l in d["lights"]],
         stop_signs=[StopSign(**s) for s in d["stop_signs"]],
-        history=History(**d["history"]), version=d.get("version", SCENE_VERSION))
+        history=History(**d["history"]), version=d.get("version", SCENE_VERSION),
+        visible=d.get("visible"))
 
 
 def route_from_dict(d):

@@ -1,0 +1,133 @@
+# Closed-loop stage 4, the camera label run's check: the same job as
+# naut/closed-loop-labels-camera.yaml on 4 routes, before the 44-route run.
+#
+# It answers, in about 20-30 min:
+# 1. Does the camera path work in CARLA? The label agent's camera code
+#    (closed_loop/pdm_label_agent.py, CL_CAMERAS=1) has only run against
+#    synthetic depth images. Look at a few <route>/pdm_label/frames/<tick>/
+#    (simlingo_front.jpg next to the Scene's visible ids for that tick), and at
+#    client.log's "[PDMLabelAgent] light boxes" and "stop sign" lines per route
+#    (does each stop sign match a mesh named stop, and is it the sign in the
+#    frames?).
+# 2. Is the GPU busy enough? Two 1024 x 512 cameras render far less than the
+#    render smoke test's rig (~51% GPU), so this may sit under NRP's 40%. Read
+#    the node's DCGM_FI_DEV_GPU_UTIL over the run (the smoke test's pod had no
+#    series of its own). Under 40%: change the GPU list or the job before the
+#    full run.
+# 3. Does the table build pass? python -m closed_loop.predictor_data <run> <out>
+#    stops if a kind (objects, lights, stop signs) is present but never seen.
+#
+# Routes (from the Scene-log rerun's labels): 27529 Town04 PedestrianCrossing
+# (a stop sign and a pedestrian), 24294 Town02 ParkingCrossingPedestrian (a
+# red light and a pedestrian), 26956 Town05 SignalizedJunctionRightTurn (red
+# lights; the smoke test's route), 25854 Town03 HazardAtSideLaneTwoWays (a
+# bypass). Output: /sc-rwx-vol/cbvlam/closed_loop/labels_camera_check/<ts>/.
+# Sizing as the full job (see its header); the deadline allows 2 h.
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-labels-camera-check
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-labels-camera-check
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 7200
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-labels-camera-check
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-GeForce-RTX-3090
+                      - NVIDIA-A10
+                      - NVIDIA-GeForce-RTX-2080-Ti
+                      - NVIDIA-RTX-A5000
+                      - NVIDIA-TITAN-RTX
+      initContainers:
+        - name: carla-server
+          image: carlasim/carla:0.9.15
+          restartPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /home/carla
+              { echo "=== $(date -u +%FT%TZ) nvidia-smi ==="; nvidia-smi || echo "(no nvidia-smi)"; } 2>&1 | tee -a /shared/server.log
+              echo "=== $(date -u +%FT%TZ) CarlaUE4.sh -RenderOffScreen ===" | tee -a /shared/server.log
+              ./CarlaUE4.sh -RenderOffScreen -nosound -carla-rpc-port=2000 2>&1 | tee -a /shared/server.log
+          env:
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: "all"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "12Gi"
+              nvidia.com/gpu: 1
+            limits:
+              cpu: "4"
+              memory: "12Gi"
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      containers:
+        - name: client
+          image: python:3.7.17-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              # libglib2.0-0: PDM-Lite imports cv2 (via transfuser_utils), and even the
+              # headless OpenCV wheel links libgthread-2.0, which python:3.7-slim lacks.
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates libglib2.0-0
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              exec bash /tmp/cb-vlam-av/closed_loop/scripts/run_routes.sh
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: CL_CAMERAS
+              value: "1"
+            - name: ROUTE_IDS
+              value: "27529 24294 26956 25854"
+            - name: RUNS
+              value: "pdm_label"
+            - name: OUT_ROOT
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels_camera_check
+            - name: SERVER_WAIT_S
+              value: "900"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol
+        - name: shared
+          emptyDir:
+            sizeLimit: 5Gi
