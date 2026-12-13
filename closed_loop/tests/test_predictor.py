@@ -304,40 +304,28 @@ def test_static_visibility_counts_a_light_that_faces_the_camera():
 
 def test_stop_boxes_follow_the_maps_stop_records():
     """A painted stop counts by its road box, a pole sign by its mesh, a stop with
-    both by both. No record on the stop's lane stops the script; a pole sign
-    without a mesh stops it only when in view."""
+    both by both. The lane's records decide; without any, records within OWN_M of
+    the sign actor do; another lane's paint farther away doesn't; a stop with no
+    paint and no mesh has nothing to see."""
     mesh = {"box_to_world": V.pose(12.0, 4.0, 1.5, 0.0).tolist(), "extent": [0.1, 0.4, 0.4],
             "name": "BP_Stop2_SM_0", "distance_m": 0.5}
     road = {"box_to_world": V.pose(12.0, 0.0, 0.0, 0.0).tolist(), "extent": [1.0, 1.0, 0.1],
             "name": "Road_Marking_Town05_12_SM_0", "distance_m": 2.0}
+    neighbour = {"name": S.PAINTED, "distance_m": 3.4}
 
-    def stop(names, nearby=(mesh, road)):
+    def stop(lane, nearby=(road,), records=(neighbour,)):
         return {"x": 10.0, "y": 0.0, "z": 0.0, "actor": [12.0, 4.0, 0.0],
                 "lane_yaw_deg": 0.0, "lane_width_m": 3.5, "nearby": list(nearby),
-                "lane_records": [{"name": n} for n in names],
-                "records": [{"name": S.PAINTED}]}       # another lane's paint: ignored
+                "lane_records": [{"name": n} for n in lane], "records": list(records)}
 
-    painted, _ = S.stop_boxes(7, stop([S.PAINTED]))
+    painted = S.stop_boxes(7, stop([S.PAINTED]))
     assert len(painted) == 1 and np.allclose(painted[0][1][:3, 3], [10.0, 0.0, 0.0]), painted
-    pole, missing = S.stop_boxes(7, stop([S.POLE]))
-    assert len(pole) == 1 and np.allclose(pole[0][1][:3, 3], [12.0, 4.0, 1.5]) and not missing, pole
-    assert len(S.stop_boxes(7, stop([S.PAINTED, S.POLE]))[0]) == 2
-    for bad in (stop([]), stop(["Sign_Yield"])):
-        try:
-            S.stop_boxes(7, bad)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("should stop the script: {}".format(bad["lane_records"]))
-    no_mesh = stop([S.POLE], nearby=[road])
-    behind, ahead = _camera_at(20.0, 4.0, 0.0), _camera_at(0.0, 4.0, 0.0)
-    assert S.stop_boxes(7, no_mesh, behind, 90.0) == ([], True)
-    try:
-        S.stop_boxes(7, no_mesh, ahead, 90.0)
-    except ValueError as e:
-        assert "in view" in str(e)
-    else:
-        raise AssertionError("a pole sign in view without a mesh should stop the script")
+    pole = S.stop_boxes(7, stop(["Sign_Stop"], nearby=[mesh, road]))
+    assert len(pole) == 1 and np.allclose(pole[0][1][:3, 3], [12.0, 4.0, 1.5]), pole
+    assert len(S.stop_boxes(7, stop([S.PAINTED, "Sign_Stop"], nearby=[mesh, road]))) == 2
+    assert len(S.stop_boxes(7, stop([], records=[{"name": S.PAINTED, "distance_m": 0.5}]))) == 1
+    assert S.stop_boxes(7, stop([])) == []                  # the neighbour's paint, 3.4 m away
+    assert S.stop_boxes(7, stop(["Sign_Stop"])) == []       # a sign record but no sign in the world
 
 
 def _camera_at(x, y, yaw_deg):

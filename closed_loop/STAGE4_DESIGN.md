@@ -168,18 +168,20 @@ depth there belongs to the nearer surface. The boxes are:
   only for heads whose lamps face the camera: the camera within 45 degrees of
   the way the lamps point, which is against the lanes the light controls. A
   head seen from its side or back shows no colour;
-- stop signs: what the map says the stop is. CARLA's OpenDRIVE stop records
-  (type 206) name each stop painted (`Stencil_STOP`) or a pole sign
-  (`Sign_Stop`). A painted stop counts by the road its STOP is painted on (the
-  stop point's lane, 3 m before and after it; the paint has no mesh, so the
-  record is what says paint is there); a pole sign by its own mesh (`BP_Stop*`,
-  within 4 m of the sign actor). Only records that apply to the stop's own
-  lane count (`Waypoint.get_landmarks_of_type` along the lane, 10 m before to
-  10 m past the stop point; Codex review, 2026-12-12: a neighbouring
-  approach's paint must not mark it). Matching by distance or OpenDRIVE road
-  failed: a stop's record is often on another road (the stop point lands on
-  the junction's connecting road) and 2-7 m from the sign actor. A stop with neither record stops the recompute; so does
-  a pole sign without a mesh when it is in the camera's view.
+- stop signs: what the world shows of them. CARLA's OpenDRIVE stop records
+  (type 206) say whether a STOP is painted on the road (`Stencil_STOP`; the
+  paint has no mesh, so the record is what says it is there). A painted stop
+  counts by the road its STOP is on (the stop point's lane, 3 m before and
+  after it); a pole sign by its own mesh (`BP_Stop*`, within 4 m of the sign
+  actor). A stop's records are those on its own lane
+  (`Waypoint.get_landmarks_of_type`, 10 m before to 10 m past the stop point),
+  or, where that finds none (6 stops), those within 1.5 m of the sign actor;
+  another stop's records are never closer than 3.3 m, so a neighbouring
+  approach's paint can't mark it (Codex review, 2026-12-12). Matching by
+  distance alone or by OpenDRIVE road failed: a stop's record is often on
+  another road and 2-7 m from the sign actor. A stop with neither paint nor a
+  mesh has nothing to see: Town05 has two (528, 554), at 58 m in the one frame
+  each that faces them, with nothing visible there.
 
 **What the first run showed, and the fix (2026-12-12).** The camera label run
 (`labels_camera/20261212_111527_PST`, 43 routes, with route 27529 from the
