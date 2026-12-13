@@ -1,0 +1,4 @@
+{
+  "agent": "simlingo",
+  "description": "SimLingo (Renz et al., CVPR 2025), unchanged: InternVL2-1B fine-tuned on PDM-Lite data, driving from SimLingo's front camera, its speed and two route target points (team_code/agent_simlingo.py in RenzKa/simlingo). The evaluator passes it the checkpoint path (SIMLINGO_CKPT in scripts/run_routes.sh), not this file. Its published Bench2Drive score is in the SimLingo paper (not looked up here)."
+}
