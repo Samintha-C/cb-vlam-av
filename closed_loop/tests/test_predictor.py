@@ -302,6 +302,35 @@ def test_static_visibility_counts_a_light_that_faces_the_camera():
         shutil.rmtree(tmp)
 
 
+def test_stop_boxes_follow_the_maps_stop_records():
+    """A painted stop counts by its road box, a pole sign by its mesh, a stop with
+    both by both; no record, or a pole sign without a mesh, stops the script."""
+    mesh = {"box_to_world": V.pose(12.0, 4.0, 1.5, 0.0).tolist(), "extent": [0.1, 0.4, 0.4],
+            "name": "BP_Stop2_SM_0", "distance_m": 0.5}
+    road = {"box_to_world": V.pose(12.0, 0.0, 0.0, 0.0).tolist(), "extent": [1.0, 1.0, 0.1],
+            "name": "Road_Marking_Town05_12_SM_0", "distance_m": 2.0}
+
+    def stop(names, nearby=(mesh, road)):
+        return {"x": 10.0, "y": 0.0, "z": 0.0, "lane_yaw_deg": 0.0, "lane_width_m": 3.5,
+                "nearby": list(nearby), "records": [
+                    {"name": n, "distance_m": 0.0, "from_stop_point_m": 2.0} for n in names]}
+
+    painted = S.stop_boxes(7, stop([S.PAINTED]))
+    assert len(painted) == 1 and np.allclose(painted[0][1][:3, 3], [10.0, 0.0, 0.0]), painted
+    pole = S.stop_boxes(7, stop([S.POLE]))
+    assert len(pole) == 1 and np.allclose(pole[0][1][:3, 3], [12.0, 4.0, 1.5]), pole
+    assert len(S.stop_boxes(7, stop([S.PAINTED, S.POLE]))) == 2
+    far = stop([S.PAINTED])
+    far["records"][0].update(distance_m=S.RECORD_M + 1, from_stop_point_m=S.RECORD_M + 1)
+    for bad in (stop([]), far, stop([S.POLE], nearby=[road])):
+        try:
+            S.stop_boxes(7, bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("should stop the script: {}".format(bad["records"]))
+
+
 def _camera_at(x, y, yaw_deg):
     """4 x 4 camera-to-world for a camera at (x, y, 0) turned yaw_deg about z (CARLA's matrix)."""
     c, s = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))

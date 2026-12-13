@@ -8,9 +8,14 @@ from each saved frame's depth image and camera pose (camera_visibility):
 - a light: the pixels on its heads whose lamps face the camera
   (camera_visibility.faces). A head seen from the side or the back, as when
   the car waits beside the pole, shows no colour;
-- a stop sign: the pixels on the road its STOP marking is painted on
-  (camera_visibility.stop_marking), and on any level object within SIGN_M of
-  the sign actor whose name says stop (the sign's own mesh, where it has one).
+- a stop sign: what the map says the stop is. Its OpenDRIVE records (the
+  probe lists them per stop) name it painted (Stencil_STOP) or a pole sign
+  (Sign_Stop), or both. A painted stop counts by the road its STOP is painted
+  on (camera_visibility.stop_marking; the paint has no mesh, and depth can't
+  tell paint from asphalt, so the record is what says the paint is there). A
+  pole sign counts by its own mesh (a level object named stop within SIGN_M of
+  the sign actor). A stop with neither record, or a pole sign with no mesh,
+  stops the script rather than count plain road or never see the sign.
 
 Scene ids differ between runs, so a Scene light is matched to the probe's by
 its pole and a stop sign by its stop point, within MATCH_M. One that matches
@@ -38,6 +43,8 @@ from closed_loop.scene import read_scene_log
 MATCH_M = 0.5           # a Scene light or stop sign is the probe's within this
 LANES_AGREE_DEG = 30.0  # a light's controlled lanes must run within this of each other
 SIGN_M = 4.0            # a stop sign's own mesh: an object named stop this close to the sign actor
+RECORD_M = 3.0          # a stop's OpenDRIVE record: this close to the sign actor or its stop point
+PAINTED, POLE = "Stencil_STOP", "Sign_Stop"   # the records' names, from the CARLA survey
 MIN_PIXELS = 20         # for the printed summary only; predictor_data applies its own threshold
 
 
@@ -85,11 +92,24 @@ def light_boxes(light_id, probed, camera_to_world):
 
 
 def stop_boxes(sign_id, probed):
-    """The road a stop's marking is painted on, and the sign's own mesh if it has one."""
-    out = [V.stop_marking(sign_id, probed["x"], probed["y"], probed["z"],
-                          probed["lane_yaw_deg"], probed["lane_width_m"])]
-    out += [V.box(sign_id, np.array(o["box_to_world"]), o["extent"]) for o in probed["nearby"]
-            if o["distance_m"] <= SIGN_M and "stop" in o["name"].lower()]
+    """The road a painted stop's STOP is on, and a pole sign's own mesh: whichever
+    the stop's records say it has."""
+    kinds = {r["name"] for r in probed["records"]
+             if min(r["distance_m"], r["from_stop_point_m"]) <= RECORD_M}
+    where = "stop sign at ({:.1f}, {:.1f})".format(probed["x"], probed["y"])
+    if not kinds & {PAINTED, POLE}:
+        raise ValueError("{}: no {} or {} record within {} m (records: {})".format(
+            where, PAINTED, POLE, RECORD_M, sorted(kinds)))
+    out = []
+    if PAINTED in kinds:
+        out.append(V.stop_marking(sign_id, probed["x"], probed["y"], probed["z"],
+                                  probed["lane_yaw_deg"], probed["lane_width_m"]))
+    if POLE in kinds:
+        mesh = [V.box(sign_id, np.array(o["box_to_world"]), o["extent"]) for o in probed["nearby"]
+                if o["distance_m"] <= SIGN_M and "stop" in o["name"].lower()]
+        if not mesh:
+            raise ValueError("{}: a pole sign with no mesh named stop within {} m".format(where, SIGN_M))
+        out += mesh
     return out
 
 

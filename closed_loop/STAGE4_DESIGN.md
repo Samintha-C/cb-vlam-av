@@ -168,9 +168,13 @@ depth there belongs to the nearer surface. The boxes are:
   only for heads whose lamps face the camera: the camera within 45 degrees of
   the way the lamps point, which is against the lanes the light controls. A
   head seen from its side or back shows no colour;
-- stop signs: the road the STOP marking is painted on (the stop point's lane,
-  3 m before and after it), and the sign's own mesh where a level object
-  within 4 m of the sign actor is named stop.
+- stop signs: what the map says the stop is. CARLA's OpenDRIVE stop records
+  (type 206) name each stop painted (`Stencil_STOP`) or a pole sign
+  (`Sign_Stop`). A painted stop counts by the road its STOP is painted on (the
+  stop point's lane, 3 m before and after it; the paint has no mesh, so the
+  record is what says paint is there); a pole sign by its own mesh (`BP_Stop*`,
+  within 4 m of the sign actor). A stop with neither record, or a pole sign
+  without a mesh, stops the recompute.
 
 **What the first run showed, and the fix (2026-12-12).** The camera label run
 (`labels_camera/20261212_111527_PST`, 43 routes, with route 27529 from the
@@ -184,9 +188,11 @@ agent. Two rules were wrong:
 - stop signs were looked for as sign meshes tagged as traffic signs, and that
   tag holds only speed-limit signs, so none was ever seen. Route 27529's stop
   is a STOP painted on the road with no pole sign, which the painted-area box
-  covers exactly. Codex's earlier objection to counting road pixels (rule 1:
-  seeing the road isn't seeing the sign) holds only for a stop with no paint;
-  whether every stop here is painted is unchecked **(open)**.
+  covers exactly. Codex's objection to counting road pixels (rule 1: seeing
+  the road isn't seeing the sign) holds for a stop with no paint, so the map's
+  stop records decide which stops count by road (CARLA survey,
+  `carla_survey/20261212_163217_PST`: painted Town03 22, Town04 10, Town05 23,
+  Town10HD 3; pole signs Town05 11, Town10HD 6; Town01/02 none).
 
 Lights and stop signs don't move, so the fix doesn't rerun the GPU job. A
 probe of each town (`scripts/probe_static.py`, CARLA without rendering)
