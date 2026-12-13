@@ -10,8 +10,8 @@
 #    head boxes and the direction it faces, each stop's stop point, lane and
 #    any nearby mesh named stop -> /sc-rwx-vol/cbvlam/closed_loop/static_probe/<ts>/;
 # 2. counts, on every saved frame of both camera runs, the pixels on light heads
-#    whose lamps face the camera and on each stop's painted road area or sign
-#    mesh (closed_loop/static_visibility.py) -> <route>/pdm_label/static_visible.json,
+#    whose lamps face the camera and, per the map's stop records, on a painted
+#    stop's road area or a pole sign's mesh (closed_loop/static_visibility.py) -> <route>/pdm_label/static_visible.json,
 #    which predictor_data uses in place of the agent's own light and stop records.
 # Before that it puts route 27529 into the full run: the full run's attempt
 # failed (the server hung loading Town04) and moves to <full run>/_failed/27529;

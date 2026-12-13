@@ -173,8 +173,10 @@ depth there belongs to the nearer surface. The boxes are:
   (`Sign_Stop`). A painted stop counts by the road its STOP is painted on (the
   stop point's lane, 3 m before and after it; the paint has no mesh, so the
   record is what says paint is there); a pole sign by its own mesh (`BP_Stop*`,
-  within 4 m of the sign actor). A stop with neither record, or a pole sign
-  without a mesh, stops the recompute.
+  within 4 m of the sign actor). A record counts only on the stop's own road
+  and within 3 m (Codex review, 2026-12-12: a neighbouring approach's paint
+  must not mark it). A stop with neither record stops the recompute; so does
+  a pole sign without a mesh when it is in the camera's view.
 
 **What the first run showed, and the fix (2026-12-12).** The camera label run
 (`labels_camera/20261212_111527_PST`, 43 routes, with route 27529 from the

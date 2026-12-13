@@ -82,7 +82,8 @@ def probe(world):
                      from_stop_point_m=o.bounding_box.location.distance(p))
                 for o in objects if min(o.bounding_box.location.distance(a),
                                         o.bounding_box.location.distance(p)) <= NEARBY_M]
-        recs = [{"name": lm.name, "id": lm.id, "x": lm.transform.location.x, "y": lm.transform.location.y,
+        recs = [{"name": lm.name, "id": lm.id, "road_id": lm.road_id,
+                 "x": lm.transform.location.x, "y": lm.transform.location.y,
                  "z": lm.transform.location.z, "yaw_deg": lm.transform.rotation.yaw,
                  "width_m": lm.width, "height_m": lm.height,
                  "distance_m": lm.transform.location.distance(a),
@@ -91,6 +92,7 @@ def probe(world):
                                          lm.transform.location.distance(p)) <= NEARBY_M]
         stops.append({"id": s.id, "actor": [a.x, a.y, a.z], "x": p.x, "y": p.y, "z": p.z,
                       "lane_yaw_deg": wp.transform.rotation.yaw, "lane_width_m": wp.lane_width,
+                      "road_id": wp.road_id,
                       "nearby": sorted(near, key=lambda o: o["distance_m"]),
                       "records": sorted(recs, key=lambda r: r["distance_m"])})
     return {"lights": lights, "stop_signs": stops}
@@ -137,8 +139,8 @@ def main(argv=None):
                   sum(any("stop" in o["name"].lower() for o in s["nearby"]) for s in stops),
                   names_near[:10]), flush=True)
         for s in stops:
-            print("  stop {}: records {}; stop meshes {}".format(s["id"], [
-                (r["name"], round(r["distance_m"], 1), round(r["from_stop_point_m"], 1),
+            print("  stop {} (road {}): records {}; stop meshes {}".format(s["id"], s["road_id"], [
+                (r["name"], r["road_id"], round(r["distance_m"], 1), round(r["from_stop_point_m"], 1),
                  round(r["width_m"], 1), round(r["height_m"], 1)) for r in s["records"]], [
                 (o["name"], round(o["distance_m"], 1)) for o in s["nearby"] if "stop" in o["name"].lower()]),
                 flush=True)

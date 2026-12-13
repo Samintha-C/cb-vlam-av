@@ -14,8 +14,11 @@ from each saved frame's depth image and camera pose (camera_visibility):
   on (camera_visibility.stop_marking; the paint has no mesh, and depth can't
   tell paint from asphalt, so the record is what says the paint is there). A
   pole sign counts by its own mesh (a level object named stop within SIGN_M of
-  the sign actor). A stop with neither record, or a pole sign with no mesh,
-  stops the script rather than count plain road or never see the sign.
+  the sign actor). A record counts for a stop only if it is on the stop's own
+  road and within RECORD_M, so a neighbouring approach's paint can't mark it.
+  A stop with neither record stops the script rather than count plain road; a
+  pole sign with no mesh stops it only if the sign is in the camera's view
+  (within IN_VIEW_M), and is otherwise listed in the route's summary.
 
 Scene ids differ between runs, so a Scene light is matched to the probe's by
 its pole and a stop sign by its stop point, within MATCH_M. One that matches
@@ -45,6 +48,7 @@ LANES_AGREE_DEG = 30.0  # a light's controlled lanes must run within this of eac
 SIGN_M = 4.0            # a stop sign's own mesh: an object named stop this close to the sign actor
 RECORD_M = 3.0          # a stop's OpenDRIVE record: this close to the sign actor or its stop point
 PAINTED, POLE = "Stencil_STOP", "Sign_Stop"   # the records' names, from the CARLA survey
+IN_VIEW_M = 60.0        # past this a stop sign (~0.75 m) is under MIN_PIXELS in the SimLingo camera
 MIN_PIXELS = 20         # for the printed summary only; predictor_data applies its own threshold
 
 
@@ -91,11 +95,19 @@ def light_boxes(light_id, probed, camera_to_world):
     return out
 
 
-def stop_boxes(sign_id, probed):
+def in_view(x, y, z, camera_to_world, fov_deg):
+    """Whether a world point is ahead of the camera, within IN_VIEW_M and its
+    horizontal field of view (CARLA's camera: x forward, y right)."""
+    p = np.linalg.inv(camera_to_world) @ np.array([x, y, z, 1.0])
+    return 0.0 < p[0] <= IN_VIEW_M and abs(math.degrees(math.atan2(p[1], p[0]))) <= fov_deg / 2.0
+
+
+def stop_boxes(sign_id, probed, camera_to_world=None, fov_deg=None):
     """The road a painted stop's STOP is on, and a pole sign's own mesh: whichever
-    the stop's records say it has."""
-    kinds = {r["name"] for r in probed["records"]
-             if min(r["distance_m"], r["from_stop_point_m"]) <= RECORD_M}
+    the stop's records say it has. Second value: whether it is a pole sign with
+    no mesh, out of view."""
+    kinds = {r["name"] for r in probed["records"] if r["road_id"] == probed["road_id"]
+             and min(r["distance_m"], r["from_stop_point_m"]) <= RECORD_M}
     where = "stop sign at ({:.1f}, {:.1f})".format(probed["x"], probed["y"])
     if not kinds & {PAINTED, POLE}:
         raise ValueError("{}: no {} or {} record within {} m (records: {})".format(
@@ -108,9 +120,12 @@ def stop_boxes(sign_id, probed):
         mesh = [V.box(sign_id, np.array(o["box_to_world"]), o["extent"]) for o in probed["nearby"]
                 if o["distance_m"] <= SIGN_M and "stop" in o["name"].lower()]
         if not mesh:
-            raise ValueError("{}: a pole sign with no mesh named stop within {} m".format(where, SIGN_M))
+            if camera_to_world is None or in_view(*probed["actor"], camera_to_world, fov_deg):
+                raise ValueError("{}: a pole sign in view with no mesh named stop within {} m".format(
+                    where, SIGN_M))
+            return out, True
         out += mesh
-    return out
+    return out, False
 
 
 def read_depth(path):
@@ -127,7 +142,8 @@ def route(route_dir, probes):
     r, scenes = read_scene_log(log[0])
     probed = probes[r.map_name]
     out = {}
-    n = {"frames": 0, "light_before": 0, "light_after": 0, "stop_before": 0, "stop_after": 0}
+    n = {"frames": 0, "light_before": 0, "light_after": 0, "stop_before": 0, "stop_after": 0,
+         "pole_without_mesh": set()}
     for s in scenes:
         if not (s.visible and "camera" in s.visible):
             continue
@@ -139,7 +155,11 @@ def route(route_dir, probes):
         for light in s.lights:
             boxes += light_boxes(light.id, match(probed["lights"], light.x, light.y, "light"), camera_to_world)
         for sign in s.stop_signs:
-            boxes += stop_boxes(sign.id, match(probed["stop_signs"], sign.x, sign.y, "stop sign"))
+            b, missing = stop_boxes(sign.id, match(probed["stop_signs"], sign.x, sign.y, "stop sign"),
+                                    camera_to_world, cam["fov"])
+            boxes += b
+            if missing:
+                n["pole_without_mesh"].add(sign.id)
         seen = V.visible_pixels(read_depth(os.path.join(d, "simlingo_front_depth.png")),
                                 camera_to_world, cam["fov"], boxes)
         out[str(s.tick)] = [[int(k), int(v)] for k, v in sorted(seen.items())]
@@ -166,8 +186,10 @@ def main(argv=None):
         with open(os.path.join(d, "pdm_label", "static_visible.json"), "w") as f:
             json.dump(out, f)
         print("route {}: {frames} frames; frames with a light seen {light_before} -> {light_after}, "
-              "with a stop sign seen {stop_before} -> {stop_after} (agent's record -> here)".format(
-                  os.path.basename(d), **n), flush=True)
+              "with a stop sign seen {stop_before} -> {stop_after} (agent's record -> here); "
+              "pole signs without a mesh, never in view: {pole_without_mesh}".format(
+                  os.path.basename(d), **dict(n, pole_without_mesh=sorted(n["pole_without_mesh"]))),
+              flush=True)
 
 
 if __name__ == "__main__":
