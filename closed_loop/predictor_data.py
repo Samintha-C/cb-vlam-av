@@ -28,8 +28,11 @@ label run will log the route's own (Route.lanes).
 
 Visibility. In the camera label run each Scene with saved frames carries
 `visible`: per sensor, [id, count] pairs. The camera's are the pixels that show
-the object, light or stop sign, from the depth camera (camera_visibility.py);
-a lidar's would be the semantic-lidar points that hit it. An actor is seen
+the object, light or stop sign, from the depth camera (camera_visibility.py).
+The label agent counts the actors; the lights' and stop signs' counts come from
+<route>/pdm_label/static_visible.json (static_visibility.py, after the run),
+which replaces any the agent recorded, and a route with camera frames but no
+such file stops the build. A lidar's would be the semantic-lidar points that hit it. An actor is seen
 with at least MIN_PIXELS pixels or MIN_POINTS points (rule 1's thresholds,
 open; these are the render smoke test's). A run records only the sensors it
 had: the first camera run has SimLingo's front camera and no lidar, so its
@@ -207,6 +210,17 @@ def route_rows(route_dir):
     if len(log) != 1:
         raise ValueError("{}: expected one Scene log, found {}".format(route_dir, len(log)))
     route, scenes = read_scene_log(log[0])
+    framed = [s for s in scenes if s.visible and "camera" in s.visible]
+    if framed:
+        static = os.path.join(route_dir, "pdm_label", "static_visible.json")
+        if not os.path.exists(static):
+            raise ValueError("{}: camera frames but no static_visible.json; run "
+                             "closed_loop.static_visibility first".format(route_dir))
+        with open(static) as f:
+            fixed = json.load(f)
+        for s in framed:          # the lights' and stop signs' pixels: static_visibility's, not the agent's
+            mine = {l.id for l in s.lights} | {x.id for x in s.stop_signs}
+            s.visible["camera"] = [e for e in s.visible["camera"] if e[0] not in mine] + fixed[str(s.tick)]
     path = route.path()
     by_tick = {s.tick: s for s in scenes}
     logged = {t: (raw, pdm) for t, raw, pdm in

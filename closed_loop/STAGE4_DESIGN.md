@@ -164,25 +164,46 @@ lies inside the object's 3D box. A hidden object gets no pixels, because the
 depth there belongs to the nearer surface. The boxes are:
 - vehicles, pedestrians and props: the actor's bounding box, grown by 0.1 m,
   without its bottom 0.15 m (the road under it);
-- lights: the boxes around the light heads (`TrafficLight.get_light_boxes`);
-- stop signs: the sign itself, the nearest level object tagged as a traffic
-  sign whose name says stop (within 4 m of the sign actor, one object per sign;
-  the tag alone also covers speed-limit and yield signs). Whether CARLA's mesh
-  names say stop is unchecked: the agent prints each match, and a run where none
-  match fails the table build's coverage stop. A first version counted the road around the stop line,
-  but seeing that road is not seeing the sign (Codex review, 2026-12-12). A
-  stop sign without such a box (one painted only on the road) is never seen,
-  and the agent logs how many there are per route.
+- lights: the boxes around the light heads (`TrafficLight.get_light_boxes`),
+  only for heads whose lamps face the camera: the camera within 45 degrees of
+  the way the lamps point, which is against the lanes the light controls. A
+  head seen from its side or back shows no colour;
+- stop signs: the road the STOP marking is painted on (the stop point's lane,
+  3 m before and after it), and the sign's own mesh where a level object
+  within 4 m of the sign actor is named stop.
 
-The ids are the Scene's own by construction, so the id question above is
-settled for the camera. The table build's coverage stop stays as a check on
-the boxes (a kind present but never seen would mean, for example, light boxes
-in the wrong frame), and the label agent logs, per route, how far the light
-heads are from their lights. A 4-route check job
-(`naut/closed-loop-labels-camera-check.yaml`) runs first: the camera code has
-only run against synthetic depth images, and two small cameras may leave the
-GPU under NRP's 40% floor. The first run records the camera only (decision
-2 below: SimLingo is camera-only), so its lidar and both labels stay empty.
+**What the first run showed, and the fix (2026-12-12).** The camera label run
+(`labels_camera/20261212_111527_PST`, 43 routes, with route 27529 from the
+check run `labels_camera_check/20261212_113030_PST`; frames in
+`outputs/closed_loop/camera_check/`) counted lights and stop signs in the
+agent. Two rules were wrong:
+- a light the car waits beside counted as seen from the side of its housing
+  (3,611 pixels at 1.6 m on route 24294) while its lamps were out of view;
+  the facing rule above separates that view (59 degrees off the lamps) from the
+  approach (9 and 25 degrees);
+- stop signs were looked for as sign meshes tagged as traffic signs, and that
+  tag holds only speed-limit signs, so none was ever seen. Route 27529's stop
+  is a STOP painted on the road with no pole sign, which the painted-area box
+  covers exactly. Codex's earlier objection to counting road pixels (rule 1:
+  seeing the road isn't seeing the sign) holds only for a stop with no paint;
+  whether every stop here is painted is unchecked **(open)**.
+
+Lights and stop signs don't move, so the fix doesn't rerun the GPU job. A
+probe of each town (`scripts/probe_static.py`, CARLA without rendering)
+records the head boxes, the light's lane direction, each stop's lane and the
+meshes near it, and `static_visibility.py` counts their pixels on every saved
+frame from its depth image and camera pose, into
+`<route>/pdm_label/static_visible.json`. The table build uses those in place
+of the agent's light and stop records, and stops on a camera route without
+the file. The label agent now counts only the actors (`naut/closed-loop-camera-static.yaml`).
+
+The ids are the Scene's own by construction (a Scene light is matched to the
+probe's by its pole, a stop sign by its stop point), so the id question above
+is settled for the camera. The table build's coverage stop stays as a check on
+the boxes. The camera run records the camera only (decision 2 below: SimLingo
+is camera-only), so its lidar and both labels stay empty. Its GPU averaged
+about 19%, under NRP's 40%: two small cameras render too little for a whole
+GPU, which a later camera run has to solve.
 
 **Rule 2: a PDM-Lite label is allowed if its evidence is in the sensors.**
 Four concepts come from PDM-Lite's internals (section 4). Each also has a

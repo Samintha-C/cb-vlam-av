@@ -1,0 +1,117 @@
+# Closed-loop stage 4: what CARLA gives deterministically. Reads the maps only;
+# writes nothing into the label runs.
+#
+# 1. closed_loop/scripts/probe_static.py: per town, each light's head boxes and
+#    direction, and each stop's stop point, lane and every level object near
+#    the sign or the stop point, including road-marking meshes (RoadLines) --
+#    does CARLA have the painted STOP as its own mesh? If so, the depth check
+#    can see the paint itself (STAGE4_DESIGN.md section 3).
+# 2. closed_loop/scripts/survey_carla.py: per town, level objects per semantic
+#    tag and their names, OpenDRIVE landmarks (stop, yield, speed limit, ...),
+#    crosswalks, lane types, lane-change permissions, lane markings, junctions,
+#    traffic-light groups and timings; once, every vehicle and walker blueprint
+#    attribute. For choosing concept labels beyond the current ones.
+# Both read the map names from the camera runs' Scene logs (Town01-05, Town10HD).
+# Output: /sc-rwx-vol/cbvlam/closed_loop/carla_survey/<ts>/ (static_<town>.json,
+# survey_<town>.json, survey_blueprints.json, client.log).
+#
+# Sizing: the server as in naut/closed-loop-labels-scenes.yaml (-nullrhi, 2 CPU
+# / 8Gi, CPU only); the client holds one town's waypoints and objects (2 CPU /
+# 3Gi). Two loads of six towns plus a waypoint pass each: well under an hour;
+# deadline 2 h.
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-carla-survey
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-carla-survey
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 7200
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-carla-survey
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      initContainers:
+        - name: carla-server
+          image: carlasim/carla:0.9.15
+          restartPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /home/carla
+              echo "=== $(date -u +%FT%TZ) CarlaUE4.sh -nullrhi (no rendering, no GPU) ===" | tee -a /shared/server.log
+              ./CarlaUE4.sh -nullrhi -nosound -carla-rpc-port=2000 2>&1 | tee -a /shared/server.log
+          resources:
+            requests:
+              cpu: "2"
+              memory: "8Gi"
+            limits:
+              cpu: "2"
+              memory: "8Gi"
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      containers:
+        - name: client
+          image: python:3.7.17-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              pip install -q --no-cache-dir --prefer-binary "carla==0.9.15" "numpy==1.18.4"
+              OUT=/sc-rwx-vol/cbvlam/closed_loop/carla_survey/$(TZ='America/Los_Angeles' date +%Y%m%d_%H%M%S_%Z)
+              mkdir -p "$OUT"
+              exec > >(tee -a "$OUT/client.log") 2>&1
+              trap 'cp /shared/server.log "$OUT/server.log" 2>/dev/null || true' EXIT
+              echo "repo $(git -C /tmp/cb-vlam-av rev-parse --short HEAD)"
+              cd /tmp/cb-vlam-av
+              echo "=== 1/2 probe: lights, stops, the meshes near them ==="
+              python closed_loop/scripts/probe_static.py "$OUT" "$FULL" "$CHECK"
+              echo "=== 2/2 survey: objects, landmarks, lanes, lights, blueprints ==="
+              python closed_loop/scripts/survey_carla.py "$OUT" "$FULL" "$CHECK"
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FULL
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels_camera/20261212_111527_PST
+            - name: CHECK
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels_camera_check/20261212_113030_PST
+          resources:
+            requests:
+              cpu: "2"
+              memory: "3Gi"
+            limits:
+              cpu: "2"
+              memory: "3Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol
+        - name: shared
+          emptyDir:
+            sizeLimit: 1Gi

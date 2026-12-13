@@ -88,7 +88,8 @@ CARLA state -> perceive.py -> Scene -> extract.py -> raw measurements
 | `taxonomy_gates.py` | the taxonomy experiment's metrics, paired route bootstrap and the four gates; writes `REPORT.md` (`python -m closed_loop.taxonomy_gates <run> <taxonomy build>`) |
 | `world_edits.py` | Scene edits, slot edits and slot-world agreement on the trained fold heads (`python -m closed_loop.world_edits <run> <taxonomy build> <label run>`) |
 | `predictor_data.py` | the concept predictor's table: per kept tick, labels on the full and the visible Scene (rule 1: only what a sensor hit), PDM-Lite's labels, distances, odometry, the taxonomy experiment's folds (`python -m closed_loop.predictor_data <run> <out>`) |
-| `camera_visibility.py` | rule 1 for a camera: the pixels a depth image gives each object, light head and stop sign (a pixel counts if the surface it shows lies inside the box); numpy only, used by the label agent |
+| `camera_visibility.py` | rule 1 for a camera: the pixels a depth image gives each box (a pixel counts if the surface it shows lies inside the box); actor boxes, a stop's painted road area, whether a light's lamps face the camera; numpy only |
+| `static_visibility.py` | after a camera run: light and stop-sign pixels on every saved frame, from a town probe, into `<route>/pdm_label/static_visible.json` (`python -m closed_loop.static_visibility <probe> <run>`) |
 | `encode_frames.py` | a frozen DINOv2 over the camera label run's frames: class and region tokens per camera, cached per route (GPU; `python -m closed_loop.encode_frames <run> <out>`) |
 | `concept_predictor.py` | the direct concept predictor: a head per concept on the cached tokens, route/family/town folds, out-of-fold slot probabilities, per-concept accuracy by distance band (`python -m closed_loop.concept_predictor <table> <tokens> <out>`) |
 | `concept_rule_agent.py` | the Leaderboard agent; per-tick CSV log |
@@ -97,6 +98,7 @@ CARLA state -> perceive.py -> Scene -> extract.py -> raw measurements
 | `scripts/run_routes.sh` | what the cluster jobs run: routes × runs on the harness |
 | `scripts/check_scene_log.py` | after a label run: an offline replay of every logged Scene against the CSV, Scene log sizes |
 | `scripts/calibration_check.py` | would fold-local calibration change named-rules' `junction_yield` constants? (it would: the taxonomy experiment's named-rules gates are exploratory) |
+| `scripts/probe_static.py` | each town's light heads, light directions, stop points and nearby meshes, for `static_visibility.py` (`naut/closed-loop-camera-static.yaml`) |
 | `scripts/render_smoke.py` | render smoke test for the camera label run: CARLA rendering on a cluster GPU, tick cost with a camera rig, whether sensor ids are actor ids (`naut/closed-loop-render-smoke.yaml`) |
 | `scripts/summarize_runs.py` | per route and run: scores, concept coverage, override effect, the paired comparison with the baseline, PDM-Lite's published result |
 | `tests/test_offline.py` | CARLA-free checks (`python closed_loop/tests/test_offline.py`) |
@@ -263,11 +265,14 @@ on the smallest GPU, with `-RenderOffScreen` instead of `-nullrhi`.
    others, so gates involving named-rules are exploratory until they are calibrated
    on other routes.
 
-   The camera label run (built 2026-12-12, not run yet):
-   `naut/closed-loop-labels-camera.yaml` reruns the 44 routes on a GPU with
-   SimLingo's front camera and a depth camera at the same pose (`CL_CAMERAS=1`).
-   Every 5th tick it saves the frames and fills the Scene's `visible` from the
-   depth image (`camera_visibility.py`), since the render smoke test found the
-   instance camera's ids aren't actor ids. `naut/closed-loop-labels-camera-check.yaml`
-   runs it on 4 routes first. STAGE4_DESIGN.md, sections 3 and 7.
+   The camera label run (2026-12-12): `naut/closed-loop-labels-camera.yaml`
+   reran the 44 routes on a GPU with SimLingo's front camera and a depth camera
+   at the same pose (`CL_CAMERAS=1`), saving frames every 5th tick and the
+   actors' pixels in the Scene's `visible` (`camera_visibility.py`; the render
+   smoke test found the instance camera's ids aren't actor ids). 43 routes ran
+   in `labels_camera/20261212_111527_PST`; route 27529's server hung and its
+   copy comes from the 4-route check run. Lights and stop signs are counted
+   afterwards from the saved depth frames (`naut/closed-loop-camera-static.yaml`:
+   lamps must face the camera; a stop counts by its painted road area or sign
+   mesh). STAGE4_DESIGN.md, sections 3 and 7.
 5. VLA backbone.

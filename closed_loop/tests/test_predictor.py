@@ -8,6 +8,7 @@ so in CARLA's left-handed frame +y is to the right of the route.
 
 import argparse
 import csv
+import glob
 import json
 import os
 import shutil
@@ -16,10 +17,11 @@ import tempfile
 
 import numpy as np
 import torch
+from PIL import Image
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from closed_loop import camera_visibility as V, concept_predictor as P, dataset, encode_frames, extract, predictor_data as D, schema  # noqa: E402
+from closed_loop import camera_visibility as V, concept_predictor as P, dataset, encode_frames, extract, predictor_data as D, schema, static_visibility as S  # noqa: E402
 from closed_loop.scene import Ego, History, Light, Obj, Route, Scene, StopSign, dumps, scene_from_dict  # noqa: E402
 
 N_ROUTE = 200
@@ -99,12 +101,14 @@ def test_odometry_pads_the_history():
     assert len(D.odometry(_scene())) == 2 + 2 * D.HISTORY_SAMPLES
 
 
-def _write_run(run, rid, n_ticks, seen_at, lights=(), sensors=("camera", "lidar")):
+def _write_run(run, rid, n_ticks, seen_at, lights=(), sensors=("camera", "lidar"), static=None):
     """A fake camera label run: one route, the ego 1 m per tick along +x from 20 m,
     a pedestrian standing in its path at 60 m, and PDM-Lite's planner reporting a
     lane change to the left 20 m ahead. Ticks that are multiples of 5 carry
     visibility records from the sensors given; the camera sees the pedestrian
-    only on the ticks in seen_at, the lidar always; no sensor sees the lights."""
+    only on the ticks in seen_at, the lidar always; no sensor sees the lights.
+    static: static_visibility's light and stop-sign pixels per frame tick
+    ({tick: [[id, n], ...]}; none seen by default); False writes no file."""
     d = os.path.join(run, str(rid), "pdm_label")
     os.makedirs(d)
     route = _route()
@@ -129,6 +133,9 @@ def _write_run(run, rid, n_ticks, seen_at, lights=(), sensors=("camera", "lidar"
                                         "infractions": {}}]}}
     with open(os.path.join(d, "results.json"), "w") as f:
         json.dump(res, f)
+    if "camera" in sensors and static is not False:
+        with open(os.path.join(d, "static_visible.json"), "w") as f:
+            json.dump({str(t): (static or {}).get(t, []) for t in range(0, n_ticks, 5)}, f)
 
 
 def test_table_build_labels_what_the_clip_saw():
@@ -192,6 +199,105 @@ def test_table_build_with_a_camera_only_run():
         assert np.isnan(a["visible_lidar"]).all() and np.isnan(a["visible_both"]).all()
         assert list(m["visibility"]["coverage"]) == ["camera"], m["visibility"]["coverage"]
         assert m["hidden"]["lidar"]["ticks"] == 0 and m["hidden"]["camera"]["ticks"] == 6
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_table_build_takes_light_pixels_from_static_visibility():
+    """The agent's own light record is replaced by static_visibility's; a camera
+    route without static_visible.json stops the build."""
+    tmp = tempfile.mkdtemp()
+    try:
+        # the light is red at the ego's lane from tick 0; static_visibility sees it on ticks 0 and 5 only
+        _write_run(os.path.join(tmp, "run"), 101, 10, seen_at={0}, lights=[RED], sensors=("camera",),
+                   static={0: [[RED.id, 50]], 5: [[RED.id, 5]]})
+        sc = os.path.join(tmp, "run", "101", "pdm_label")
+        log = glob.glob(os.path.join(sc, "scenes_*.jsonl"))[0]
+        lines = open(log).read().splitlines()
+        lines = [l.replace('"camera": [', '"camera": [[%d, 900], ' % RED.id, 1) if '"camera": [' in l else l
+                 for l in lines]    # the agent claimed the light on every frame
+        open(log, "w").write("\n".join(lines) + "\n")
+        a, m = D.build(os.path.join(tmp, "run"), os.path.join(tmp, "out"), log=lambda *x: None)
+        light = schema._OFFSETS["light_state_ego_lane"]
+        by_tick = {int(t): i for i, t in enumerate(a["tick"])}
+        full, cam = a["full"][by_tick[5]], a["visible_camera"]
+        assert not np.array_equal(cam[by_tick[0]], cam[by_tick[5]])      # 50 px seen, 5 px not
+        assert np.array_equal(cam[by_tick[0], light:light + 4], full[light:light + 4])
+        os.remove(os.path.join(sc, "static_visible.json"))
+        try:
+            D.build(os.path.join(tmp, "run"), os.path.join(tmp, "out2"), log=lambda *x: None)
+        except ValueError as e:
+            assert "static_visible.json" in str(e), e
+        else:
+            raise AssertionError("a camera route without static_visible.json should stop the build")
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_stop_marking_and_lamp_facing():
+    # a flat road (z = 0) seen from 2 m up, looking along +x and tilted down by its own height
+    cam = _camera_at(0.0, 0.0, 0.0)
+    cam[2, 3] = 2.0
+    w, h, fov = 200, 100, 90.0
+    f = V.focal(w, fov)
+    rows = np.arange(h) - h / 2.0
+    depth = np.where(rows[:, None] > 0, 2.0 * f / np.maximum(rows[:, None], 1e-9), V.FAR_M) * np.ones((1, w))
+    def road(x0, x1, half_width):      # pixels on the road from x0 to x1 m ahead, |y| <= half_width
+        return sum(int(np.sum(np.abs((np.arange(w) - w / 2.0) * 2.0 / r) <= half_width))
+                   for r in rows if r > 0 and x0 <= 2.0 * f / r <= x1)
+    # the stop point 10 m ahead in the ego's lane: the road 7 to 13 m ahead, 3.5 m wide
+    along = V.visible_pixels(depth, cam, fov, [V.stop_marking(9, 10.0, 0.0, 0.0, 0.0, 3.5)])[9]
+    assert abs(along - road(7.0, 13.0, 1.75)) <= 0.05 * along, (along, road(7.0, 13.0, 1.75))
+    # turned 90 degrees, the same box lies across the road: 8.25 to 11.75 m ahead, 6 m wide
+    across = V.visible_pixels(depth, cam, fov, [V.stop_marking(9, 10.0, 0.0, 0.0, 90.0, 3.5)])[9]
+    assert abs(across - road(8.25, 11.75, 3.0)) <= 0.05 * across, (across, road(8.25, 11.75, 3.0))
+    # a head 10 m ahead, 3 m up, for a lane running +x: its lamps face -x, at the camera
+    head = V.pose(10.0, 0.0, 5.0, 0.0)
+    assert V.faces(head, cam, 0.0)
+    assert not V.faces(head, cam, 180.0)                      # a light for the other direction: its back
+    assert not V.faces(V.pose(1.0, 2.5, 5.0, 0.0), cam, 0.0)  # beside the camera: 60+ degrees off its lamps
+    assert V.faces(V.pose(6.0, 2.5, 3.0, 0.0), cam, 0.0)      # ahead and to the side: 25 degrees
+
+
+def test_static_visibility_counts_a_light_that_faces_the_camera():
+    """End to end on a fake run: depth PNGs as the agent writes them (CARLA's B, G, R
+    bytes through OpenCV), a probe file, the Scene light matched by its pole."""
+    tmp = tempfile.mkdtemp()
+    try:
+        run = os.path.join(tmp, "run")
+        _write_run(run, 101, 10, seen_at=set(), lights=[RED], sensors=("camera",), static=False)
+        d = os.path.join(run, "101", "pdm_label")
+        for t in (0, 5):                     # a wall at x = 42, the light's pole, seen from 2 m up
+            os.makedirs(os.path.join(d, "frames", str(t)))
+            cam = _camera_at(20.0 + t, 0.0, 0.0)
+            cam[2, 3] = 2.0
+            v = np.round((42.0 - cam[0, 3]) / V.FAR_M * (256.0 ** 3 - 1)) * np.ones((100, 200))
+            low, mid, high = v % 256, (v // 256) % 256, v // 65536
+            Image.fromarray(np.stack([low, mid, high], -1).astype(np.uint8)).save(   # PNG R = CARLA's R
+                os.path.join(d, "frames", str(t), "simlingo_front_depth.png"))
+            with open(os.path.join(d, "frames", str(t), "camera.json"), "w") as f:
+                json.dump({"camera_to_world": cam.tolist(), "width": 200, "height": 100, "fov": 90}, f)
+        route_name = json.loads(open(glob.glob(os.path.join(d, "scenes_*.jsonl"))[0]).readline())["map_name"]
+        head = {"box_to_world": V.pose(42.0, 3.0, 5.0, 0.0).tolist(), "extent": [0.3, 0.3, 0.6]}
+
+        def probe(lane_yaw, x=42.0):
+            os.makedirs(os.path.join(tmp, "probe"), exist_ok=True)
+            with open(os.path.join(tmp, "probe", "static_Town.json"), "w") as f:
+                json.dump({"map_name": route_name, "stop_signs": [], "lights": [
+                    {"id": 1, "x": x, "y": 3.0, "z": 5.0, "lane_yaw_deg": [lane_yaw], "heads": [head]}]}, f)
+            return S.load_probe(os.path.join(tmp, "probe"))
+
+        out, n = S.route(os.path.join(run, "101"), probe(0.0))      # lamps face -x: the camera
+        assert set(out) == {"0", "5"} and out["0"][0][0] == RED.id and out["0"][0][1] > 20, out
+        assert n["frames"] == 2 and n["light_after"] == 2, n
+        out, n = S.route(os.path.join(run, "101"), probe(180.0))    # the same head, facing away
+        assert out == {"0": [], "5": []} and n["light_after"] == 0, out
+        try:
+            S.route(os.path.join(run, "101"), probe(0.0, x=50.0))
+        except ValueError as e:
+            assert "not in the probe" in str(e)
+        else:
+            raise AssertionError("a Scene light the probe doesn't have should stop the script")
     finally:
         shutil.rmtree(tmp)
 

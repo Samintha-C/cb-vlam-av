@@ -13,10 +13,15 @@ its box.
 The boxes (built by the label agent, which has the CARLA actors):
 - vehicles, pedestrians and props: the actor's bounding box grown by MARGIN_M,
   without its bottom FLOOR_CUT_M, so the road under it doesn't count;
-- traffic lights: the boxes around the light heads (TrafficLight.get_light_boxes);
-- stop signs: the box of the sign itself (the level's traffic-sign box nearest
-  the sign actor). Seeing the road at the stop line is not seeing the sign,
-  so a stop sign without such a box is never seen.
+- traffic lights: the boxes around the light heads (TrafficLight.get_light_boxes),
+  only for heads whose lamps face the camera (faces): a head seen from its
+  side or back shows no colour;
+- stop signs: the road its STOP marking is painted on (stop_marking), and
+  the sign's own mesh where it has one. Some stops are painted only.
+
+Lights and stop signs don't move, so their boxes come from a probe of each
+town (scripts/probe_static.py) and their pixels are computed after the run
+(static_visibility.py); the label agent counts only the actors.
 
 Only the pixels inside a box's outline in the image are tested (pixel_rect),
 which keeps a frame to a fraction of a second.
@@ -35,6 +40,9 @@ MARGIN_M = 0.1            # boxes grow by this, for the depth's and the box's ow
 FLOOR_CUT_M = 0.15        # an actor's box starts this far above its bottom: not the road
 FAR_M = 1000.0            # the depth camera's far plane
 NEAR_M = 0.1              # box corners closer than this to the camera plane (or behind it)
+LAMP_VIEW_DEG = 45.0      # a light head counts only if the camera is within this of the way its lamps face
+MARKING_ALONG_M = 3.0     # a stop's painted marking: the road this far before and after its stop point,
+MARKING_Z_M = 0.3         # across its lane, and this far above and below the stop point
 
 
 def decode_depth(bgr):
@@ -57,6 +65,29 @@ def box(key, box_to_world, extent, floor_cut=0.0):
     if floor_cut:
         lo[2] = -e[2] + floor_cut
     return key, np.asarray(box_to_world, dtype=np.float64), lo, e + MARGIN_M
+
+
+def pose(x, y, z, yaw_deg):
+    """4 x 4 box_to_world for a box centred at (x, y, z), turned yaw_deg about z."""
+    c, s = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
+    return np.array([[c, -s, 0.0, x], [s, c, 0.0, y], [0.0, 0.0, 1.0, z], [0.0, 0.0, 0.0, 1.0]])
+
+
+def stop_marking(key, x, y, z, yaw_deg, lane_width_m):
+    """The road a stop's marking is painted on: its lane, MARKING_ALONG_M before and
+    after the stop point (x, y, z), along the lane's direction yaw_deg."""
+    e = np.array([MARKING_ALONG_M, lane_width_m / 2.0, MARKING_Z_M])
+    return key, pose(x, y, z, yaw_deg), -e, e
+
+
+def faces(head_to_world, camera_to_world, lane_yaw_deg, max_deg=LAMP_VIEW_DEG):
+    """Whether a light head's lamps face the camera: the camera is within max_deg of
+    the way they point, which is against the traffic the light controls (its
+    lane's direction, lane_yaw_deg)."""
+    v = np.asarray(camera_to_world)[:3, 3] - np.asarray(head_to_world)[:3, 3]
+    a = np.radians(lane_yaw_deg)
+    lamps = -np.array([np.cos(a), np.sin(a), 0.0])
+    return float(v @ lamps) >= np.cos(np.radians(max_deg)) * float(np.linalg.norm(v))
 
 
 def pixel_rect(world_to_camera, box_to_world, lo, hi, f, width, height):

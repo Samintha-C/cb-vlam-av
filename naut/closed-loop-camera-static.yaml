@@ -1,0 +1,133 @@
+# Closed-loop stage 4: traffic-light and stop-sign visibility for the camera label run,
+# computed after the run from its saved depth frames (no GPU, no rerun).
+#
+# Why: the camera label run (naut/closed-loop-labels-camera.yaml, 2026-12-12)
+# counted a light as seen from the side of its housing while the car waited
+# beside it, and saw no stop sign at all: it looked for a sign mesh, and the
+# stops on these routes are STOP markings painted on the road. Lights and stop
+# signs don't move, so this job
+# 1. probes each town once (closed_loop/scripts/probe_static.py): each light's
+#    head boxes and the direction it faces, each stop's stop point, lane and
+#    any nearby mesh named stop -> /sc-rwx-vol/cbvlam/closed_loop/static_probe/<ts>/;
+# 2. counts, on every saved frame of both camera runs, the pixels on light heads
+#    whose lamps face the camera and on each stop's painted road area or sign
+#    mesh (closed_loop/static_visibility.py) -> <route>/pdm_label/static_visible.json,
+#    which predictor_data uses in place of the agent's own light and stop records.
+# Before that it puts route 27529 into the full run: the full run's attempt
+# failed (the server hung loading Town04) and moves to <full run>/_failed/27529;
+# the check run's copy (same commit, completed) takes its place.
+#
+# Check in client.log: per town, lights without head boxes (should be 0; if
+# not, get_light_boxes needs a rendering server) and the nearby object names
+# with "stop" in them (the sign meshes, if any); per route, frames with a
+# light / stop sign seen, agent's record -> recomputed.
+#
+# Sizing: the server as in naut/closed-loop-labels-scenes.yaml (-nullrhi, 2 CPU
+# / 8Gi, CPU only). The client reads one route's Scene log and one 1024 x 512
+# depth frame at a time (the label agent's client peaked at 0.7 GiB); 2 CPU / 3Gi.
+# About 6 map loads plus ~6,500 frames at ~0.1 s: under an hour; deadline 2 h.
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-camera-static
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-camera-static
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 7200
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-camera-static
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      initContainers:
+        - name: carla-server
+          image: carlasim/carla:0.9.15
+          restartPolicy: Always
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /home/carla
+              echo "=== $(date -u +%FT%TZ) CarlaUE4.sh -nullrhi (no rendering, no GPU) ===" | tee -a /shared/server.log
+              ./CarlaUE4.sh -nullrhi -nosound -carla-rpc-port=2000 2>&1 | tee -a /shared/server.log
+          resources:
+            requests:
+              cpu: "2"
+              memory: "8Gi"
+            limits:
+              cpu: "2"
+              memory: "8Gi"
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      containers:
+        - name: client
+          image: python:3.7.17-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              pip install -q --no-cache-dir --prefer-binary "carla==0.9.15" "numpy==1.18.4" "Pillow==9.5.0"
+              OUT=/sc-rwx-vol/cbvlam/closed_loop/static_probe/$(TZ='America/Los_Angeles' date +%Y%m%d_%H%M%S_%Z)
+              mkdir -p "$OUT"
+              exec > >(tee -a "$OUT/client.log") 2>&1
+              trap 'cp /shared/server.log "$OUT/server.log" 2>/dev/null || true' EXIT
+              echo "repo $(git -C /tmp/cb-vlam-av rev-parse --short HEAD)"
+              if ! ls "$FULL"/27529/pdm_label/scenes_*.jsonl >/dev/null 2>&1; then
+                echo "=== route 27529: the full run's attempt -> _failed/, the check run's copy in its place ==="
+                mkdir -p "$FULL/_failed"
+                if [ -d "$FULL/27529" ]; then mv "$FULL/27529" "$FULL/_failed/27529"; fi
+                cp -r "$CHECK/27529" "$FULL/27529"
+              fi
+              cd /tmp/cb-vlam-av
+              echo "=== 1/2 probe ==="
+              python closed_loop/scripts/probe_static.py "$OUT" "$FULL" "$CHECK"
+              echo "=== 2/2 light and stop-sign visibility ==="
+              for RUN in "$FULL" "$CHECK"; do
+                echo "--- $RUN"
+                python -m closed_loop.static_visibility "$OUT" "$RUN"
+              done
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FULL
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels_camera/20261212_111527_PST
+            - name: CHECK
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels_camera_check/20261212_113030_PST
+          resources:
+            requests:
+              cpu: "2"
+              memory: "3Gi"
+            limits:
+              cpu: "2"
+              memory: "3Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol
+        - name: shared
+          emptyDir:
+            sizeLimit: 1Gi
