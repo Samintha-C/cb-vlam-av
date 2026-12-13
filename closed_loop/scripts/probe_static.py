@@ -12,9 +12,12 @@ Scene logs name, it loads the map and writes <out_dir>/static_<town>.json:
   perceive.py finds it), its lane's direction and width, and every level object
   within NEARBY_M of the sign actor or of the stop point, with its name, semantic
   tag and box: the sign's own mesh (BP_Stop*); and the map's own stop records
-  within NEARBY_M (OpenDRIVE signals of type 206, Map.get_all_landmarks), whose
-  names say what the stop is: Stencil_STOP, painted on the road (the paint has
-  no mesh of its own), or Sign_Stop, a sign on a pole.
+  that apply to its lane (OpenDRIVE signals of type 206 that
+  Waypoint.get_landmarks_of_type finds along the lane, from LANE_BACK_M before
+  the stop point to LANE_AHEAD_M past it), whose names say what the stop is:
+  Stencil_STOP, painted on the road (the paint has no mesh of its own), or
+  Sign_Stop, a sign on a pole. For the log, also every type-206 record within
+  NEARBY_M, whatever its lane.
 
 Prints, per town, how many lights have head boxes and which nearby object
 names mention "stop": the run's log is the check that the probe found what
@@ -39,6 +42,8 @@ import carla  # noqa: E402
 from closed_loop import perceive  # noqa: E402
 
 NEARBY_M = 8.0          # level objects this close to a stop sign actor are listed
+LANE_BACK_M = 10.0      # a stop's own records: searched along its lane from this far before the stop point
+LANE_AHEAD_M = 20.0     # ... for this far (to 10 m past it)
 
 
 def matrix(tf):
@@ -59,6 +64,25 @@ def maps_in(run_dirs):
             with open(log) as f:
                 names.add(json.loads(f.readline())["map_name"])
     return sorted(names)
+
+
+def record(lm, a, p):
+    return {"name": lm.name, "id": lm.id, "road_id": lm.road_id,
+            "x": lm.transform.location.x, "y": lm.transform.location.y,
+            "z": lm.transform.location.z, "yaw_deg": lm.transform.rotation.yaw,
+            "width_m": lm.width, "height_m": lm.height,
+            "distance_m": lm.transform.location.distance(a),
+            "from_stop_point_m": lm.transform.location.distance(p)}
+
+
+def lane_records(wp, a, p):
+    """The type-206 records that apply to the stop point's lane, near the stop point."""
+    found = {}
+    for start in wp.previous(LANE_BACK_M) or [wp]:
+        for lm in start.get_landmarks_of_type(LANE_AHEAD_M, "206", False):
+            r = record(lm, a, p)
+            found[(r["id"], r["name"], round(r["x"], 1), round(r["y"], 1))] = r
+    return sorted(found.values(), key=lambda r: r["from_stop_point_m"])
 
 
 def probe(world):
@@ -82,19 +106,14 @@ def probe(world):
                      from_stop_point_m=o.bounding_box.location.distance(p))
                 for o in objects if min(o.bounding_box.location.distance(a),
                                         o.bounding_box.location.distance(p)) <= NEARBY_M]
-        recs = [{"name": lm.name, "id": lm.id, "road_id": lm.road_id,
-                 "x": lm.transform.location.x, "y": lm.transform.location.y,
-                 "z": lm.transform.location.z, "yaw_deg": lm.transform.rotation.yaw,
-                 "width_m": lm.width, "height_m": lm.height,
-                 "distance_m": lm.transform.location.distance(a),
-                 "from_stop_point_m": lm.transform.location.distance(p)}
-                for lm in records if min(lm.transform.location.distance(a),
-                                         lm.transform.location.distance(p)) <= NEARBY_M]
+        recs = [record(lm, a, p) for lm in records
+                if min(lm.transform.location.distance(a), lm.transform.location.distance(p)) <= NEARBY_M]
         stops.append({"id": s.id, "actor": [a.x, a.y, a.z], "x": p.x, "y": p.y, "z": p.z,
                       "lane_yaw_deg": wp.transform.rotation.yaw, "lane_width_m": wp.lane_width,
                       "road_id": wp.road_id,
                       "nearby": sorted(near, key=lambda o: o["distance_m"]),
-                      "records": sorted(recs, key=lambda r: r["distance_m"])})
+                      "records": sorted(recs, key=lambda r: r["distance_m"]),
+                      "lane_records": lane_records(wp, a, p)})
     return {"lights": lights, "stop_signs": stops}
 
 
@@ -139,9 +158,10 @@ def main(argv=None):
                   sum(any("stop" in o["name"].lower() for o in s["nearby"]) for s in stops),
                   names_near[:10]), flush=True)
         for s in stops:
-            print("  stop {} (road {}): records {}; stop meshes {}".format(s["id"], s["road_id"], [
-                (r["name"], r["road_id"], round(r["distance_m"], 1), round(r["from_stop_point_m"], 1),
-                 round(r["width_m"], 1), round(r["height_m"], 1)) for r in s["records"]], [
+            print("  stop {}: its lane's records {}; all records near {}; stop meshes {}".format(s["id"], [
+                (r["name"], round(r["distance_m"], 1), round(r["from_stop_point_m"], 1))
+                for r in s["lane_records"]], [
+                (r["name"], round(r["distance_m"], 1), round(r["from_stop_point_m"], 1)) for r in s["records"]], [
                 (o["name"], round(o["distance_m"], 1)) for o in s["nearby"] if "stop" in o["name"].lower()]),
                 flush=True)
 

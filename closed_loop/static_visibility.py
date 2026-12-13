@@ -14,8 +14,9 @@ from each saved frame's depth image and camera pose (camera_visibility):
   on (camera_visibility.stop_marking; the paint has no mesh, and depth can't
   tell paint from asphalt, so the record is what says the paint is there). A
   pole sign counts by its own mesh (a level object named stop within SIGN_M of
-  the sign actor). A record counts for a stop only if it is on the stop's own
-  road and within RECORD_M, so a neighbouring approach's paint can't mark it.
+  the sign actor). Only the records that apply to the stop's own lane count
+  (the probe finds them along the lane), so a neighbouring approach's paint
+  can't mark it.
   A stop with neither record stops the script rather than count plain road; a
   pole sign with no mesh stops it only if the sign is in the camera's view
   (within IN_VIEW_M), and is otherwise listed in the route's summary.
@@ -46,7 +47,6 @@ from closed_loop.scene import read_scene_log
 MATCH_M = 0.5           # a Scene light or stop sign is the probe's within this
 LANES_AGREE_DEG = 30.0  # a light's controlled lanes must run within this of each other
 SIGN_M = 4.0            # a stop sign's own mesh: an object named stop this close to the sign actor
-RECORD_M = 3.0          # a stop's OpenDRIVE record: this close to the sign actor or its stop point
 PAINTED, POLE = "Stencil_STOP", "Sign_Stop"   # the records' names, from the CARLA survey
 IN_VIEW_M = 60.0        # past this a stop sign (~0.75 m) is under MIN_PIXELS in the SimLingo camera
 MIN_PIXELS = 20         # for the printed summary only; predictor_data applies its own threshold
@@ -106,12 +106,11 @@ def stop_boxes(sign_id, probed, camera_to_world=None, fov_deg=None):
     """The road a painted stop's STOP is on, and a pole sign's own mesh: whichever
     the stop's records say it has. Second value: whether it is a pole sign with
     no mesh, out of view."""
-    kinds = {r["name"] for r in probed["records"] if r["road_id"] == probed["road_id"]
-             and min(r["distance_m"], r["from_stop_point_m"]) <= RECORD_M}
+    kinds = {r["name"] for r in probed["lane_records"]}
     where = "stop sign at ({:.1f}, {:.1f})".format(probed["x"], probed["y"])
     if not kinds & {PAINTED, POLE}:
-        raise ValueError("{}: no {} or {} record within {} m (records: {})".format(
-            where, PAINTED, POLE, RECORD_M, sorted(kinds)))
+        raise ValueError("{}: no {} or {} record on its lane (records: {})".format(
+            where, PAINTED, POLE, sorted(kinds)))
     out = []
     if PAINTED in kinds:
         out.append(V.stop_marking(sign_id, probed["x"], probed["y"], probed["z"],

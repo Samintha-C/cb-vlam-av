@@ -173,9 +173,12 @@ depth there belongs to the nearer surface. The boxes are:
   (`Sign_Stop`). A painted stop counts by the road its STOP is painted on (the
   stop point's lane, 3 m before and after it; the paint has no mesh, so the
   record is what says paint is there); a pole sign by its own mesh (`BP_Stop*`,
-  within 4 m of the sign actor). A record counts only on the stop's own road
-  and within 3 m (Codex review, 2026-12-12: a neighbouring approach's paint
-  must not mark it). A stop with neither record stops the recompute; so does
+  within 4 m of the sign actor). Only records that apply to the stop's own
+  lane count (`Waypoint.get_landmarks_of_type` along the lane, 10 m before to
+  10 m past the stop point; Codex review, 2026-12-12: a neighbouring
+  approach's paint must not mark it). Matching by distance or OpenDRIVE road
+  failed: a stop's record is often on another road (the stop point lands on
+  the junction's connecting road) and 2-7 m from the sign actor. A stop with neither record stops the recompute; so does
   a pole sign without a mesh when it is in the camera's view.
 
 **What the first run showed, and the fix (2026-12-12).** The camera label run
