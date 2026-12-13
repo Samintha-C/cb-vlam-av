@@ -101,6 +101,16 @@ def town(world):
     }
 
 
+def value(attribute):
+    """A blueprint attribute's value; as_str() refuses bool, int and float attributes."""
+    for cast in (attribute.as_str, attribute.as_bool, attribute.as_int, attribute.as_float):
+        try:
+            return cast()
+        except RuntimeError:
+            pass
+    return str(attribute)
+
+
 def blueprints(world):
     out = {}
     for kind in ("vehicle", "walker", "static.prop"):
@@ -110,7 +120,7 @@ def blueprints(world):
             for a in bp:
                 if a.id in ("role_name", "color", "driver_id"):
                     continue
-                attrs[a.id][str(a.recommended_values or a.as_str())] += 1
+                attrs[a.id][str(a.recommended_values or value(a))] += 1
         out[kind] = {"blueprints": len(bps), "attributes": {k: dict(v.most_common(20)) for k, v in attrs.items()}}
     out["vehicle_light_states"] = [n for n in dir(carla.VehicleLightState) if not n.startswith("_")]
     out["semantic_tags"] = [n for n in dir(carla.CityObjectLabel) if not n.startswith("_")]
