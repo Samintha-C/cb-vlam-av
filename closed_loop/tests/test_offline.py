@@ -849,6 +849,15 @@ def test_junction_yield_and_brake():
     c = _concepts(raw, exp)
     assert c["binding_constraint"] == "junction_yield" and c["gap_to_binding_object"] == 3
     assert c["time_to_conflict"] is not None
+    # nor at a red light: the light binds
+    exp, _, _ = labels.derive(dict(raw, light_state="red"), _pdm(
+        vehicle_hazard="1", reduced_type="vehicle.tesla.model3", reduced_dist_m="12.5"))
+    assert exp.get("binding_kind") != "junction_yield", exp
+    # a yellow binds only while the ego can still stop: 4 m/s needs 2.7 m
+    for gap, yields in ((10.0, False), (1.0, True)):
+        exp, _, _ = labels.derive(dict(raw, light_state="yellow", dist_to_stop_line_m=gap), _pdm(
+            vehicle_hazard="1", reduced_type="vehicle.tesla.model3", reduced_dist_m="12.5"))
+        assert (exp.get("binding_kind") == "junction_yield") == yields, (gap, exp)
     # the same hazard on open road is not a junction yield
     exp, _, _ = labels.derive(_raw(), _pdm(vehicle_hazard="1", reduced_type="vehicle.tesla.model3",
                                            reduced_dist_m="12.5"))

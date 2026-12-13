@@ -59,6 +59,8 @@ import math
 
 import numpy as np
 
+from closed_loop import extract
+
 # RoadOption values (agents.navigation.local_planner), passed in by the agent
 LANE_CHANGE_LOOKAHEAD_M = 40.0     # lane_change_required: "soon"
 LANE_CHANGE_NOW_M = 5.0            # lateral action change_*: within this
@@ -222,11 +224,15 @@ def derive(raw, pdm):
     }
 
     # junction_yield: PDM-Lite stopped for a forecast collision with a vehicle
-    # at a junction
+    # at a junction. Not when the ego must stop for its light (red, or a
+    # stoppable yellow): the light binds (as taxonomies.fallback_raw; label
+    # audit, 2026-12-12)
     rtype = pdm.get("reduced_type") or ""
     if (str(pdm.get("vehicle_hazard")) in ("1", "True", "true")
             and rtype.startswith("vehicle.")
-            and raw.get("junction_phase") in ("approaching", "inside")):
+            and raw.get("junction_phase") in ("approaching", "inside")
+            and not extract.light_binds(raw.get("light_state"), _f(raw.get("dist_to_stop_line_m")),
+                                        _f(raw.get("ego_speed_mps")) or 0.0)):
         # PDM-Lite's distance is centre to centre; take off about two half-lengths
         d = _f(pdm.get("reduced_dist_m"))
         gap = max(0.0, d - 2.5) if d is not None else 0.0

@@ -92,6 +92,13 @@ class RouteFrame(object):
         return abs(z - self.path.z_at(along + self.ego_along)) > LEVEL_TOL_M
 
 
+def light_binds(state, gap, speed):
+    """The ego must stop for its light: red, or yellow while it can still stop
+    comfortably before the line (YELLOW_DECEL_MPS2)."""
+    return state == "red" or (state == "yellow" and gap is not None
+                              and gap >= speed ** 2 / (2.0 * YELLOW_DECEL_MPS2))
+
+
 def stop_sign_ahead(frame, stop_signs, ego_xy, lane_width, half_len):
     """(sign, gap m) of the nearest stop sign on the route ahead, or (None, None).
 
@@ -231,9 +238,7 @@ def concepts_from_scene(scene, path):
             gap = max(0.0, gap)
             if light_gap is None or gap < light_gap:
                 light_state, light_gap = light.state, gap
-    if light_state == "red" or (
-            light_state == "yellow"
-            and light_gap >= speed ** 2 / (2.0 * YELLOW_DECEL_MPS2)):
+    if light_binds(light_state, light_gap, speed):
         cands.append(("red_light", light_gap, 0.0))
 
     # Stop sign on the route ahead that the ego has not stopped for yet.

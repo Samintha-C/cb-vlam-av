@@ -20,7 +20,10 @@ that (section 3) isn't built. Losses follow the slot type:
 - binary and ordinal: binary cross-entropy per slot (an ordinal's thermometer
   slots: slot j is on when the bin is above j);
 - n/a: its own binary cross-entropy; the value slots' loss counts only ticks
-  that have a value.
+  that have a value;
+- unknown (NaN slots, predictor_data.unknown_where_hidden: what decides the
+  concept is out of view): the tick counts for that concept's loss and scores
+  not at all, and for the other concepts as usual.
 The heads share no parameters, so training them together is training each
 alone. Each head keeps the weight decay and epoch with its lowest loss on the
 validation fold.
@@ -110,8 +113,8 @@ def load_features(features_dir, cameras="all", tokens="cls"):
 
 
 def scored_rows(table, feats, y):
-    """Table rows that have a label in y (not NaN) and every frame of their clip in feats."""
-    ok = ~np.isnan(y[:, 0]) & (table["clip_ticks"] >= 0).all(1)
+    """Table rows that have a label in y (some concept not NaN) and every frame of their clip in feats."""
+    ok = ~np.isnan(y).all(1) & (table["clip_ticks"] >= 0).all(1)
     for i in np.flatnonzero(ok):
         r = int(table["route"][i])
         ok[i] = r in feats and np.isin(table["clip_ticks"][i], feats[r][0]).all()
@@ -155,8 +158,13 @@ class ConceptHeads(nn.Module):
 
 
 def concept_loss(c, z, y):
-    """One concept's mean loss: z its logits, y its true slots, both (B, width)."""
+    """One concept's mean loss: z its logits, y its true slots, both (B, width).
+    Rows where the concept is unknown (NaN slots) don't count."""
+    known = ~torch.isnan(y).any(1)
+    z, y = z[known], y[known]
     loss = z.new_zeros(())
+    if not len(y):
+        return loss
     if c["na"]:
         loss = F.binary_cross_entropy_with_logits(z[:, -1], y[:, -1])
         has = y[:, -1] < 0.5
@@ -198,6 +206,9 @@ def fit(tr, va, mu, sd, configs, seed, device):
     config and epoch with the lowest validation loss. tr, va: (x, y) CPU
     tensors. Returns (model, [(hidden, wd) per concept], [val loss per concept])."""
     (x, y), (xv, yv) = tr, va
+    for c, o in zip(schema.CONCEPTS, OFFSETS):     # an all-unknown fold would select on a loss of 0
+        if torch.isnan(y[:, o]).all() or torch.isnan(yv[:, o]).all():
+            raise ValueError("{} has no known labels in the training or validation fold".format(c["name"]))
     n = len(WIDTHS)
     best = [(float("inf"), None, None)] * n         # (val loss, head state, config) per concept
     for hidden, wd in configs:
@@ -269,17 +280,21 @@ def band_of(d):
 def concept_metrics(true_slots, pred_slots, distances):
     """Per concept: scores overall and by distance band, and for ordinals the
     share within one bin (n/a must match exactly). distances: {table key: (N,)}."""
-    t, p = values(true_slots), values(pred_slots)
+    t, p = values(np.nan_to_num(true_slots)), values(pred_slots)
     out = {}
-    for c in schema.CONCEPTS:
+    for c, o in zip(schema.CONCEPTS, OFFSETS):
         name = c["name"]
+        known = ~np.isnan(true_slots[:, o])          # unknown ticks aren't scored for this concept
+        t[name] = [v for v, k in zip(t[name], known) if k]
+        p[name] = [v for v, k in zip(p[name], known) if k]
+        dist = {key: d[known] for key, d in distances.items()}
         m = dict(scores(t[name], p[name]), computed=name in COMPUTED)
         if c["type"] == "ordinal":
             m["within_one"] = float(np.mean([
                 (a is None and b is None) or (a is not None and b is not None and abs(a - b) <= 1)
                 for a, b in zip(t[name], p[name])]))
         if name in DISTANCE_OF:
-            bands = [band_of(d) for d in distances[DISTANCE_OF[name]]]
+            bands = [band_of(d) for d in dist[DISTANCE_OF[name]]]
             m["bands"] = {b: scores([a for a, bb in zip(t[name], bands) if bb == b],
                                     [a for a, bb in zip(p[name], bands) if bb == b]) for b in BANDS}
         out[name] = m

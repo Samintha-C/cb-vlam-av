@@ -23,9 +23,9 @@ The 4 PDM-sourced concepts and their fallbacks (section 4):
     concept                           named_pdm (PDM-Lite)             named_rules (fallback, from the Scene)
     bypass_required                   scenario list            a stationary obstacle in the ego's path
     binding_constraint=junction_yield forecast collision       a vehicle whose straight-line path reaches
-                                                               the junction part of the route within
+                      (not when the light binds)               the junction part of the route within
                                                                YIELD_GAP_S of the ego, the ego without
-                                                               priority
+                                                               priority (not when the light binds)
     lane_change_required, bypass side route shift              the side away from the obstacle
     target_lane_free, bypass          path_clear (two-way)     no vehicle in the passing lane over the
                                                                next FREE_WINDOW_S
@@ -379,9 +379,13 @@ def fallback_raw(scene, path, raw, route_lc):
     if lc == "none":
         raw["target_lane_free"] = None
     # as labels.derive does for PDM-Lite's flag: a conflict approaching or
-    # inside a junction binds, whatever else is nearer
+    # inside a junction binds, whatever else is nearer, unless the ego must
+    # stop for its light (the crossing traffic has the green). Without that
+    # exception the yield outranked a red light on 691 ticks of the camera
+    # run (label audit, 2026-12-12)
     jc = junction_conflict(scene, frame, light)
-    if jc is not None and raw["junction_phase"] in ("approaching", "inside"):
+    if (jc is not None and raw["junction_phase"] in ("approaching", "inside")
+            and not extract.light_binds(light, raw["dist_to_stop_line_m"], raw["ego_speed_mps"])):
         gap = jc[0]
         v = raw["ego_speed_mps"]
         raw["binding_kind"] = "junction_yield"

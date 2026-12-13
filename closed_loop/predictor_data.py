@@ -60,12 +60,21 @@ the predictor's held-out routes are the heads'. Ticks without a visibility
 record have NaN visible labels; the trainer uses only the rows where its label
 set is defined.
 
+Unknown. Computed on the visible Scene alone, a concept whose evidence is out
+of view claims its absence: "no light" while the car waits beside a red one,
+"lane free" with a car alongside (label audit, 2026-12-12). So a visible label
+that differs from the full Scene's is unknown (NaN slots for that concept),
+and the camera's target_lane_free=True always is, since the front camera never
+sees the passing lane behind the car (unknown_where_hidden). The trainer skips
+unknown concepts tick by tick. Deciding which ticks are unknown uses the full
+Scene, which is fine for building training labels; it is never an input.
+
 Distances, all on the full Scene, split the predictor's accuracy into bands:
 each concept by the distance to what it is about (concept_predictor.DISTANCE_OF).
 
 Output (out_dir): table.npz (see ARRAYS) and manifest.json. The manifest
-counts, per modality, the ticks where a concept's full and visible labels
-differ: how much the car can't know.
+counts, per modality, the ticks where a concept is unknown: how much the car
+can't know.
 
 No CARLA here.
 """
@@ -99,7 +108,8 @@ ARRAYS = {
     "clip_ticks": "int64 (N, CLIP) the frames the predictor sees on the tick, newest first, "
                   "which its visible labels are computed from; -1: no frame",
     "full": "float32 (N, 53) named_rules slots on the full Scene, without the route's lane changes",
-    "visible_camera": "float32 (N, 53) the same on the camera-visible Scene; NaN rows: no visibility record",
+    "visible_camera": "float32 (N, 53) the same on the camera-visible Scene; NaN rows: no visibility record; "
+                      "NaN slots of one concept: unknown, what decides it is out of view (unknown_where_hidden)",
     "visible_lidar": "float32 (N, 53) the same on the lidar-visible Scene",
     "visible_both": "float32 (N, 53) the same on the Scene seen by either",
     "pdm": "float32 (N, 53) named_pdm slots (stage 3's labels, 4 concepts from PDM-Lite), "
@@ -143,6 +153,23 @@ def visible_scene(scene, ids):
         scene, objects=[o for o in scene.objects if o.id in ids],
         lights=[l for l in scene.lights if l.id in ids],
         stop_signs=[s for s in scene.stop_signs if s.id in ids])
+
+
+def unknown_where_hidden(full, vis, modality):
+    """The visible Scene's concepts in slot layout, with NaN slots (unknown) for
+    each concept whose value differs from the full Scene's: what decides it is
+    out of view, and the visible value would claim an absence the sensors never
+    checked ("no light" while the car waits beside a red one, "lane free" with
+    a car alongside). The camera's target_lane_free=True is unknown too: it
+    needs the passing lane up to FREE_BEHIND_M behind the car, which the front
+    camera never sees (label audit, 2026-12-12)."""
+    x = schema.encode(vis)
+    for c in schema.CONCEPTS:
+        n = c["name"]
+        if vis[n] != full[n] or (modality == "camera" and n == "target_lane_free" and vis[n] is True):
+            o = schema._OFFSETS[n]
+            x[o:o + len(schema._slot_names(c))] = np.nan
+    return x
 
 
 def concepts_on(scene, path):
@@ -251,24 +278,19 @@ def route_rows(route_dir):
                     continue
                 ids = seen[m][r["tick"]]         # what the tick's own frame shows
                 vis, _ = concepts_on(visible_scene(scene, ids), path)
-                row["visible_" + m] = schema.encode(vis)
+                row["visible_" + m] = unknown_where_hidden(full, vis, m)
         rows.append(row)
     return rows, info
 
 
-def differences(full, visible):
-    """Per concept, the ticks where the full and the visible labels differ, and
-    the ticks where a constraint binds on the full Scene but none on the visible
-    one, over the rows that have visible labels."""
-    has = ~np.isnan(visible[:, 0])
-    differ = collections.Counter()
-    hidden = 0
-    for f, v in zip(full[has], visible[has]):
-        a, b = schema.decode(f), schema.decode(v)
-        differ.update(c for c in schema.NAMES if a[c] != b[c])
-        hidden += int(a["binding_constraint"] != "none" and b["binding_constraint"] == "none")
-    return {"ticks": int(has.sum()), "differ": {c: differ[c] for c in schema.NAMES},
-            "binding_hidden": hidden}
+def unknowns(visible):
+    """Per concept, the ticks with visible labels where it is unknown (its slots
+    NaN, unknown_where_hidden), over the rows that have visible labels."""
+    has = ~np.isnan(visible).all(1)
+    v = visible[has]
+    return {"ticks": int(has.sum()),
+            "unknown": {c["name"]: int(np.isnan(v[:, schema._OFFSETS[c["name"]]]).sum())
+                        for c in schema.CONCEPTS}}
 
 
 def build(run_dir, out_dir, seed=taxonomy_data.SEED, log=print):
@@ -331,7 +353,7 @@ def build(run_dir, out_dir, seed=taxonomy_data.SEED, log=print):
         "arrays": ARRAYS, "ticks": int(len(a["route"])),
         "visibility": {"min_pixels": MIN_PIXELS, "min_points": MIN_POINTS, "clip": CLIP,
                        "clip_step_s": CLIP_STEP_S, "coverage": cover, "never_seen": never_seen},
-        "hidden": {m: differences(a["full"], a["visible_" + m]) for m in MODALITIES},
+        "hidden": {m: unknowns(a["visible_" + m]) for m in MODALITIES},
         "routes": {str(r): infos[r] for r in sorted(infos)},
         "folds": {k: {str(f): sorted(int(r) for r, i in infos.items() if i[k] == f)
                       for f in sorted({i[k] for i in infos.values()})}
@@ -349,10 +371,9 @@ def summary(m):
         if not h["ticks"]:
             lines.append("{}: no visibility records".format(mod))
             continue
-        differ = ", ".join("{} {}".format(c, n) for c, n in h["differ"].items() if n)
-        lines.append("{}: {} ticks with visibility; full and visible labels differ on: {}; "
-                     "a constraint binds but is hidden on {}".format(
-                         mod, h["ticks"], differ or "none", h["binding_hidden"]))
+        unknown = ", ".join("{} {}".format(c, n) for c, n in h["unknown"].items() if n)
+        lines.append("{}: {} ticks with visibility; unknown (what decides it out of view): {}".format(
+            mod, h["ticks"], unknown or "none"))
     for mod, c in m["visibility"]["coverage"].items():
         lines.append("{} saw, of the Scene's ids: {}".format(
             mod, ", ".join("{} {}/{}".format(k, a, b) for k, (a, b) in c.items())))

@@ -117,6 +117,28 @@ tick:
   Whether CARLA 0.9.15's instance id equals the actor id is unchecked (the
   docs that say so are for a newer branch).
 
+**Unknown, not absent (label audit, 2026-12-12).** Computed on the visible
+Scene alone, a concept whose evidence is out of view claims its absence: "no
+light" while the car waits beside a red one (158 camera ticks, 130 of them on
+route 28035, the light last seen a median 16 s earlier), "lane free" with a
+car alongside (all 7 of the camera's lane-free flips were a car 2.5-8.4 m
+behind or beside the ego). So a visible label that differs from the full
+Scene's is unknown: NaN slots for that concept on that tick, and the predictor
+skips it there (`predictor_data.unknown_where_hidden`). The camera's
+`target_lane_free=True` is always unknown, since the rule checks the passing
+lane from 10 m behind the car and the front camera never sees it; the
+camera's lane-free labels are therefore only "not free" or n/a. The full
+Scene decides which ticks are unknown, which is fine for training labels; it
+is never an input. A different visible object standing in for a hidden one is
+unknown too, not a valid label for that object: of the camera's 221 unknown
+`binding_constraint` ticks, 167 see nothing binding and 54 see a farther
+constraint of another kind (mostly a hidden red light), and of 43 unknown
+`lead_closing_rate` ticks, 29 see a farther car as the lead. Each label would
+name the wrong thing as what binds. The masking is at most 6% of the camera's
+ticks for any concept; the predictor's metrics give each concept's scored
+count (`n`), so the coverage stays visible. A fold where a concept has no
+known labels stops the trainer rather than selecting a head on a loss of 0.
+
 Visibility is per modality, because a camera-only predictor must not be scored
 on objects only lidar saw. An object is camera-visible with at least P
 instance-segmentation pixels, and lidar-visible with at least N_POINTS semantic-lidar
@@ -306,9 +328,18 @@ looking at where the first versions disagreed with PDM-Lite on the Scene-log rer
   1.0 s; the ego is assumed to move at 6 m/s or more, so a car waiting at the
   line still yields. A conflict approaching or inside a junction binds even
   when something else is nearer, as `labels.derive` does with PDM-Lite's
-  flag (route 26990 waits at a red light while PDM-Lite flags crossing
-  traffic). The ego has priority only on a green light without a left turn
-  (heading change across the junction).
+  flag. The ego has priority only on a green light without a left turn
+  (heading change across the junction). **When the ego must stop for its
+  light (red, or a yellow it can still stop for: `extract.light_binds`), the
+  light binds, not the yield, in both the rule and `labels.derive` (changed
+  2026-12-12).**
+  The earlier version let the yield outrank the red, because route 26990
+  waits at a red while PDM-Lite flags crossing traffic. On the camera run
+  that made the rule say "yield" at a red light on 691 ticks, against
+  PDM-Lite's 80, and 691 of the rule's 826 disagreements with PDM-Lite were
+  there. With the change, the two disagree on 157 ticks instead of 929. The
+  agreement table below predates it, as do stage 3's and the taxonomy
+  experiment's labels.
 - `target_lane_free`: the passing lane must be free from 10 m behind the ego
   to 10 m past the obstacle, now and over the next 4 s.
 

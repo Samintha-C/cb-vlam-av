@@ -97,6 +97,15 @@ def test_junction_yield_fallback():
     # far too late to conflict
     _, path, sc = _scene([_obj(40.0, 60.0, vy=-8.0, yaw=-90.0)], junction=(30, 50), speed=5.0)
     assert _rules(sc, path)["binding_kind"] != "junction_yield"
+    # a red light: the light binds, not the crossing traffic (which has the green)
+    red = Light(id=1, state="red", x=31.0, y=5.0, z=0.0, stop_points=[[29.0, 0.0, 0.0, 1, -1]])
+    _, path, sc = _scene([_obj(40.0, 23.0, vy=-8.0, yaw=-90.0)], lights=[red], junction=(30, 50), speed=5.0)
+    r = _rules(sc, path)
+    assert r["binding_kind"] == "red_light", r
+    # a yellow the ego can still stop for binds as a red does
+    yellow = Light(id=1, state="yellow", x=31.0, y=5.0, z=0.0, stop_points=[[29.0, 0.0, 0.0, 1, -1]])
+    _, path, sc = _scene([_obj(40.0, 23.0, vy=-8.0, yaw=-90.0)], lights=[yellow], junction=(30, 50), speed=5.0)
+    assert _rules(sc, path)["binding_kind"] == "red_light"
 
 
 def test_lane_relation_and_route_lane_changes():

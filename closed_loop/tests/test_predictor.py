@@ -149,15 +149,19 @@ def test_table_build_labels_what_the_clip_saw():
         by_tick = {int(t): i for i, t in enumerate(a["tick"])}
         cam = a["visible_camera"]
         # seen at 10: visible on tick 10 only, not on 20, whose clip holds frame 10 as
-        # its earlier frame (that frame shows where the pedestrian was, not where it is)
-        for t, expect in ((0, 0.0), (5, 0.0), (10, 1.0), (15, 0.0), (20, 0.0), (25, 0.0)):
-            assert cam[by_tick[t], vru] == expect, (t, cam[by_tick[t], vru])
+        # its earlier frame (that frame shows where the pedestrian was, not where it is).
+        # Unseen, the pedestrian is unknown (NaN), not absent: the full Scene has it
+        for t in (0, 5, 15, 20, 25):
+            assert np.isnan(cam[by_tick[t], vru]), (t, cam[by_tick[t], vru])
+        assert cam[by_tick[10], vru] == 1.0
+        assert cam[by_tick[15], schema._OFFSETS["junction_phase"]] == a["full"][by_tick[15], schema._OFFSETS["junction_phase"]]
         assert a["clip_ticks"][by_tick[15]].tolist() == [15, 5] and a["clip_ticks"][by_tick[5]].tolist() == [5, 0]
         assert np.isnan(cam[by_tick[11]]).all() and a["clip_ticks"][by_tick[11]].tolist() == [-1, -1]
         assert (a["visible_lidar"][[by_tick[t] for t in range(0, 30, 5)], vru] == 1.0).all()
         h = m["hidden"]["camera"]
-        assert h["ticks"] == 6 and h["differ"]["vru_in_conflict_zone"] == 5 and h["binding_hidden"] == 5, h
-        assert m["hidden"]["lidar"]["differ"]["vru_in_conflict_zone"] == 0
+        assert h["ticks"] == 6 and h["unknown"]["vru_in_conflict_zone"] == 5, h
+        assert h["unknown"]["binding_constraint"] == 5 and h["unknown"]["junction_phase"] == 0, h
+        assert m["hidden"]["lidar"]["unknown"]["vru_in_conflict_zone"] == 0
         assert m["visibility"]["coverage"]["camera"] == {"objects": [1, 1], "lights": [0, 0],
                                                          "stop_signs": [0, 0]}
         # the pedestrian binds, so its gap is the binding gap; a pedestrian is no obstacle
@@ -195,7 +199,7 @@ def test_table_build_with_a_camera_only_run():
         a, m = D.build(os.path.join(tmp, "run"), os.path.join(tmp, "out"), log=lambda *x: None)
         vru = schema._OFFSETS["vru_in_conflict_zone"]
         by_tick = {int(t): i for i, t in enumerate(a["tick"])}
-        assert a["visible_camera"][by_tick[10], vru] == 1.0 and a["visible_camera"][by_tick[15], vru] == 0.0
+        assert a["visible_camera"][by_tick[10], vru] == 1.0 and np.isnan(a["visible_camera"][by_tick[15], vru])
         assert np.isnan(a["visible_lidar"]).all() and np.isnan(a["visible_both"]).all()
         assert list(m["visibility"]["coverage"]) == ["camera"], m["visibility"]["coverage"]
         assert m["hidden"]["lidar"]["ticks"] == 0 and m["hidden"]["camera"]["ticks"] == 6
@@ -395,6 +399,37 @@ def _random_concepts(rng):
            "junction_phase": ["none", "approaching", "inside", "exiting"][rng.randint(4)],
            "speed_limit_kmh": [50.0, 80.0, 100.0][rng.randint(3)]}
     return schema.discretize(raw)
+
+
+def test_unknown_where_hidden():
+    """A concept whose visible value differs from the full Scene's is unknown;
+    the others keep their value. The camera's lane-free is always unknown (it
+    can't see behind the car); a lidar's isn't."""
+    v = _random_concepts(np.random.RandomState(1))
+    v.update(binding_constraint="lead_vehicle", vru_in_conflict_zone=False,
+             lane_change_required="left", target_lane_free=True, bypass_required=True)
+    full = dict(v, vru_in_conflict_zone=True)
+    x = D.unknown_where_hidden(full, v, "camera")
+    for name, unknown in (("vru_in_conflict_zone", True), ("target_lane_free", True),
+                          ("binding_constraint", False), ("junction_phase", False)):
+        c = schema.spec(name)
+        o, w = schema._OFFSETS[name], len(schema._slot_names(c))
+        assert np.isnan(x[o:o + w]).all() == unknown and np.isnan(x[o:o + w]).any() == unknown, name
+    lidar = D.unknown_where_hidden(full, v, "lidar")
+    assert not np.isnan(lidar[schema._OFFSETS["target_lane_free"]])
+
+
+def test_concept_loss_skips_unknown_ticks():
+    c = schema.spec("vru_in_conflict_zone")
+    z = torch.tensor([[5.0], [5.0]])
+    y = torch.tensor([[1.0], [float("nan")]])
+    assert abs(float(P.concept_loss(c, z, y)) - float(torch.nn.functional.binary_cross_entropy_with_logits(
+        z[:1], y[:1]))) < 1e-6
+    assert float(P.concept_loss(c, z, torch.full((2, 1), float("nan")))) == 0.0
+    true = np.stack([schema.encode(_random_concepts(np.random.RandomState(k))) for k in range(4)])
+    true[1:, schema._OFFSETS["vru_in_conflict_zone"]] = np.nan
+    m = P.concept_metrics(true, np.nan_to_num(true), {k: np.full(4, 5.0) for k in set(P.DISTANCE_OF.values())})
+    assert m["vru_in_conflict_zone"]["n"] == 1 and m["binding_constraint"]["n"] == 4, m["vru_in_conflict_zone"]
 
 
 def test_concept_loss_masks_na_values():
