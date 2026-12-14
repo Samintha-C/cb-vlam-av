@@ -15,8 +15,9 @@
 #   "simlingo" SimLingo, the camera-only VLA (team_code/agent_simlingo.py in
 #              RenzKa/simlingo at $SIMLINGO_COMMIT), unchanged. Needs Python 3.8
 #              (its pins), a GPU in this container, a rendering server
-#              (CL_CAMERAS=1) and its weights, downloaded once to $SIMLINGO_DIR
-#              (naut/closed-loop-simlingo.yaml)
+#              (CL_CAMERAS=1) and its weights, downloaded once to $SIMLINGO_DIR.
+#              naut/closed-loop-simlingo.yaml runs this script inside the CARLA
+#              container, so server and SimLingo share one GPU
 #
 # Harness: Bench2Drive as forked in carla_garage (autonomousvision/carla_garage,
 # branch leaderboard_2, folder Bench2Drive/). It is upstream Bench2Drive plus the
@@ -108,14 +109,15 @@ if [ "$NEED_PDM_LITE" = 1 ]; then
     "torch==1.13.1+cpu"
 fi
 if [ "$NEED_SIMLINGO" = 1 ]; then
-  # SimLingo's environment.yaml pins (Python 3.8) for what its agent imports. torch
+  # SimLingo's environment.yaml pins (Python 3.8) for every third-party module its
+  # agent path imports (team_code/ and simlingo_training/, read 2026-12-14). torch
   # 2.2.0 from PyPI brings its own CUDA 12.1 libraries. numpy moves up from the
   # harness's 1.18.4 to SimLingo's 1.23.0 (scipy 1.10 needs at least 1.19.5).
   pip install -q --no-cache-dir --prefer-binary "torch==2.2.0" "torchvision==0.17.0" \
     "transformers==4.46.3" "tokenizers==0.20.3" "huggingface-hub==0.27.0" "peft==0.13.2" \
     "hydra-core==1.3.2" "omegaconf==2.3.0" "pytorch-lightning==2.4.0" "timm==0.9.16" \
     "einops==0.7.0" "accelerate==1.0.1" "safetensors==0.5.2" "numpy==1.23.0" \
-    "scipy==1.10.1" "filterpy==1.4.5" "ujson==5.9.0" "pillow==10.2.0"
+    "scipy==1.10.1" "filterpy==1.4.5" "ujson==5.9.0" "pillow==10.2.0" "rdp==0.8"
 fi
 pip freeze > "$RUN_DIR/pip_freeze.txt"
 
