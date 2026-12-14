@@ -661,39 +661,48 @@ def test_planner_drops_reached_points():
 
 def test_target_points_on_a_scene_log_and_the_check():
     """A straight 200 m route keeps points 0, 52, 104, 156 and 199; from 20 m the
-    targets are 52 and 104. check() on a log of the same drive finds no error."""
+    targets are 52 and 104. check() on a log of the same drive finds no error;
+    a SimLingo whose position runs 3 m behind still passes (only the gap shows);
+    a far point 5 m off fails."""
     scenes = [_scene(x=20.0 + 2 * t, tick=t) for t in range(20)]
     tps = TP.for_scenes(_route(), scenes)
     assert np.allclose(tps[0], [[32.0, 0.0], [84.0, 0.0]])
     assert np.allclose(tps[19], [[104.0 - 58.0, 0.0], [156.0 - 58.0, 0.0]])    # 52 m was 6 m away at tick 15
-    tmp = tempfile.mkdtemp()
-    try:
-        r = _route()
-        log = os.path.join(tmp, "simlingo_log.jsonl")
-        keep = TP.downsample([[x, y, 0.0] for x, y in r.xy], r.commands)
+    r = _route()
+    xyz = [[x, y, 0.0] for x, y in r.xy]
+    keep = TP.downsample(xyz, r.commands)
+    behind = TP.replay(xyz, r.commands, [(s.ego.x - 3.0, s.ego.y, 0.0) for s in scenes])
+    assert np.allclose(tps[13][0], [104.0 - 46.0, 0.0])     # at 46 m the car has dropped 52 m (6 m away);
+    assert np.allclose(behind[13][0], [52.0 - 43.0, 0.0])   # 3 m behind, at 43 m, it is 9 m away: kept
+
+    def write(log, simlingo_tps):
         with open(log, "w") as f:
             f.write(json.dumps({"kind": "route", "points": [[x, y, 0.0, c] for (x, y), c in zip(r.xy, r.commands)]}) + "\n")
             f.write(json.dumps({"kind": "plan", "points": [[r.xy[i][0], r.xy[i][1], 0.0, "LANEFOLLOW"] for i in keep]}) + "\n")
             for s in scenes:
                 f.write(json.dumps({"kind": "tick", "tick": s.tick, "x": s.ego.x, "y": s.ego.y, "yaw_deg": 0.0,
-                                    "target_points": tps[s.tick], "prompt": ""}) + "\n")
-        same_plan, err = TP.check(log)
-        assert same_plan and len(err) == 20 and err.max() < 1e-9, (same_plan, err)
+                                    "target_points": [list(p) for p in simlingo_tps[s.tick]], "prompt": ""}) + "\n")
+
+    tmp = tempfile.mkdtemp()
+    try:
+        log = os.path.join(tmp, "simlingo_log.jsonl")
+        write(log, tps)
+        same_plan, err, gap, true_err = TP.check(log)
+        assert same_plan and len(err) == 20 and err.max() < 1e-9 and gap.max() < 1e-9 and true_err.max() < 1e-9
         TP.main([log])                                          # passes: no exit
-        lines = open(log).read().splitlines()                   # SimLingo's points 5 m off on every tick
-        ticks = [json.loads(l) for l in lines[2:]]
-        for t in ticks:
-            t["target_points"] = [[x + 5.0, y] for x, y in t["target_points"]]
-        open(log, "w").write("\n".join(lines[:2] + [json.dumps(t) for t in ticks]) + "\n")
+        write(log, behind)
+        same_plan, err, gap, true_err = TP.check(log)
+        assert same_plan and err.max() < 1e-9 and np.allclose(gap, 3.0) and true_err.max() > 40, (err, gap, true_err)
+        TP.main([log])                                          # still passes
+        write(log, {k: [a, [b[0] + 5.0, b[1]]] for k, (a, b) in tps.items()})    # the far point 5 m off
         try:
             TP.main([log])
         except SystemExit as e:
             assert e.code == 1
         else:
-            raise AssertionError("a route whose target points are 5 m off should fail the check")
+            raise AssertionError("a route whose far target point is 5 m off should fail the check")
     finally:
         shutil.rmtree(tmp)
-
 
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

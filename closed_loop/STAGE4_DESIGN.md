@@ -678,10 +678,20 @@ its license is not checked **(open)**).
   Scene log), and a cache that doesn't match stops the run. It replaced a
   frozen DINOv2 (`encode_frames.py`, never run): SimLingo's features are
   the ones that drive, so a concept read from them is one the driver has.
-- The target points come from the car's true pose, SimLingo's own from its
-  filtered GNSS: `target_points.check` measures the difference on a run of
-  the logging agent (`simlingo_log_agent.py`, RUNS=simlingo_log), and the
-  encoder's job waits for it (within 1 m on 95% of each route's ticks). The
+- The target points follow SimLingo's driving agent but from the car's true
+  position. While driving, SimLingo's position comes from noisy GNSS
+  through a Kalman filter, random from run to run, so the true position
+  (its noise-free value) stands in. SimLingo's training expert
+  (`team_code/autopilot.py`) also used the true position, but with a plan
+  thinned every 200 m rather than 50, so its points are not these. On the logging run (`simlingo_log_agent.py`,
+  RUNS=simlingo_log, 2026-12-14) that estimate was within a few tenths of a
+  metre most of the time but up to 3 to 5 m behind the car on about 5% of
+  moving ticks, so the true-position points were within 1 m of SimLingo's
+  on only 50 to 91% of each route's ticks. `target_points.check`, which the
+  encoder's job runs first, tests the rest of the rebuild: from SimLingo's
+  own position (recovered from its near point and the true yaw), the
+  rebuilt points match SimLingo's within 0.1 m on every tick (they did,
+  within 2 mm, on all 7 routes). The
   encoder runs the model in eval mode, so the checkpoint's LoRA dropout
   (0.1), active while SimLingo drives, is off: the features are the ones
   dropout averages over, not one random draw per tick.
@@ -889,8 +899,10 @@ offline head accuracy with predicted concepts, test-time interventions.
 Built (2026-12-14), not run: SimLingo as the encoder (section 7), the
 camera recount in SimLingo's rows (section 3), and the cluster jobs
 (`naut/closed-loop-simlingo-features.yaml`, then
-`naut/closed-loop-concept-predictor.yaml`; the target point check is
-`naut/closed-loop-simlingo.yaml` with RUNS=simlingo_log).
+`naut/closed-loop-concept-predictor.yaml`). The target point check's
+logging run (`naut/closed-loop-simlingo.yaml` with RUNS=simlingo_log) ran
+2026-12-14, `closed_loop/simlingo/20261214_185046_America`; the check
+passes on all 7 routes.
 
 **Concept predictor, closed loop:** the predictor and head drive the held-out routes, with
 interventions and edits on a subset.

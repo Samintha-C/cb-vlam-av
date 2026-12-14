@@ -4,11 +4,14 @@
 # Run 1 (2026-12-14, RUNS=simlingo, 6 CPU / 28 GiB): DS 25318 100, 25378 70,
 # 26406 100, 26950 100, 26956 60, 26990 60, 27529 28.8 (mean 74.1, RC 100 on
 # all); ~14 min per route. Use: GPU 62%, CPU 2.4, RAM peak 5.2 GiB.
-# Now RUNS=simlingo_log: the same SimLingo, plus a per-tick log of the target
+# Run 2 (2026-12-14, RUNS=simlingo_log, 4 CPU / 12 GiB, an A10): DS 100, 70,
+# 100, 100, 100, 100, 80 in the same order (mean 92.9; the same SimLingo, so
+# one run of these routes is a noisy measure). ~26 min per route. Use: GPU
+# 42%, CPU 1.9, RAM peak 11.0 GiB. Output 20261214_185046_America.
+# RUNS=simlingo_log is the same SimLingo, plus a per-tick log of the target
 # points in its prompt and the car's true pose (closed_loop/simlingo_log_agent.py),
 # so closed_loop/target_points.py's rebuild of those points, which the feature
-# encoder uses, can be checked; run_routes.sh prints the check at the end
-# (target_points.check: the rebuilt points' distance from SimLingo's own).
+# encoder uses, can be checked; run_routes.sh prints the check at the end.
 #
 # SimLingo (RenzKa/simlingo, CVPR 2025) is InternVL2-1B fine-tuned on PDM-Lite
 # data. It drives from one front camera (1024 x 512, 110 degrees, the camera

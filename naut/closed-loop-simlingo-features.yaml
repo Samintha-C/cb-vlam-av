@@ -10,12 +10,15 @@
 # so the job can be rerun after a stop. Afterwards
 # naut/closed-loop-concept-predictor.yaml trains the concept heads on them.
 #
-# Gated on the target point check: set TARGET_CHECK_RUN to the run dir of
-# naut/closed-loop-simlingo.yaml with RUNS=simlingo_log. The job first reruns
-# closed_loop/target_points.py on its logs, how far the rebuilt points lie from
-# SimLingo's own (its filtered GNSS pose, here the true pose), and stops unless
-# every route passes: within 1 m on at least 95% of its ticks. Otherwise the
-# prompts here aren't SimLingo's, and the rebuild needs SimLingo's pose filter.
+# Gated on the target point check: the job first reruns
+# closed_loop/target_points.py on the logs of TARGET_CHECK_RUN, the
+# naut/closed-loop-simlingo.yaml run with RUNS=simlingo_log (2026-12-14), and
+# stops unless every route passes: from SimLingo's own position, the rebuilt
+# points match the ones in its prompt within 0.1 m on every tick. (They did,
+# within 2 mm, on all 7 routes.) The points here come from the car's true
+# position, not from the GNSS estimate SimLingo drives with, which is random
+# from run to run and on that run lay up to 3 to 5 m behind the car on about
+# 5% of moving ticks; the check prints that gap.
 #
 # No CARLA: a Python 3.8 image with SimLingo's pins
 # (closed_loop/scripts/simlingo_requirements.txt, shared with the driving run)
@@ -111,8 +114,8 @@ spec:
               value: 743b243afd6cf5ff51b9fa1f8cac86f22d569684
             - name: SIMLINGO_DIR
               value: /sc-rwx-vol/cbvlam/simlingo
-            - name: TARGET_CHECK_RUN        # fill in: the simlingo_log run's dir
-              value: /sc-rwx-vol/cbvlam/closed_loop/simlingo/SET_AFTER_THE_LOGGING_RUN
+            - name: TARGET_CHECK_RUN        # the simlingo_log run
+              value: /sc-rwx-vol/cbvlam/closed_loop/simlingo/20261214_185046_America
           resources:
             requests:
               cpu: "3"

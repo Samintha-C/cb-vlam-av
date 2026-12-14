@@ -32,9 +32,10 @@ Two differences from driving:
   tick's features are one random draw. Dropout is a training regulariser;
   eval mode gives the features it averages over, the same on every run, so a
   concept head reads the scene rather than the draw;
-- the target points come from the car's true pose, not SimLingo's filtered
-  GNSS (target_points.py; its check, on a run of the logging agent, gates this
-  encoder's job).
+- the target points follow SimLingo's driving agent, but from the car's true
+  position, not the GNSS estimate it drives with, which is random from run
+  to run (target_points.py, which says how far apart they were; its check,
+  on a run of the logging agent, gates this encoder's job).
 
 One cache per route, <out_dir>/<route>.npz, with what it was made from
 (settings, cache_key: content digests of the frames, the Scene log, the
