@@ -1,0 +1,4 @@
+{
+  "agent": "simlingo_log",
+  "description": "SimLingo driving unchanged, as the simlingo run, plus a per-tick log of the car's true pose and the target points in SimLingo's prompt (closed_loop/simlingo_log_agent.py), so target_points.py's rebuild of those points can be checked."
+}

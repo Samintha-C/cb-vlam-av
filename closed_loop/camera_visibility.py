@@ -20,8 +20,9 @@ The boxes (built by the label agent, which has the CARLA actors):
   the sign's own mesh where it has one. Some stops are painted only.
 
 Lights and stop signs don't move, so their boxes come from a probe of each
-town (scripts/probe_static.py) and their pixels are computed after the run
-(static_visibility.py); the label agent counts only the actors.
+town (scripts/probe_static.py). After the run, frame_visibility.py counts
+every box again on the saved frames, keeping only the rows SimLingo sees
+(simlingo_rows: it cuts off the bottom of the image before reading it).
 
 Only the pixels inside a box's outline in the image are tested (pixel_rect),
 which keeps a frame to a fraction of a second.
@@ -43,6 +44,12 @@ NEAR_M = 0.1              # box corners closer than this to the camera plane (or
 LAMP_VIEW_DEG = 45.0      # a light head counts only if the camera is within this of the way its lamps face
 MARKING_ALONG_M = 3.0     # a stop's painted marking: the road this far before and after its stop point,
 MARKING_Z_M = 0.3         # across its lane, and this far above and below the stop point
+
+
+def simlingo_rows(height):
+    """The image rows SimLingo reads: it drops the bottom 4.8/16 of the image
+    (359 of 512 rows), with this expression (agent_simlingo.py, LingoAgent.tick)."""
+    return int(height - (height * 4.8) // 16)
 
 
 def decode_depth(bgr):
@@ -110,10 +117,11 @@ def pixel_rect(world_to_camera, box_to_world, lo, hi, f, width, height):
     return r0, r1, c0, c1
 
 
-def visible_pixels(depth_m, camera_to_world, fov_deg, boxes):
+def visible_pixels(depth_m, camera_to_world, fov_deg, boxes, rows=None):
     """{key: pixels}: per key, the pixels whose surface point lies inside one of its
     boxes (keys with none are left out). depth_m: (rows, columns) meters along
-    the camera's x; camera_to_world: 4 x 4; boxes: from box()."""
+    the camera's x; camera_to_world: 4 x 4; boxes: from box(); rows: count only
+    the image's top rows rows (simlingo_rows), None for the whole image."""
     h, w = depth_m.shape
     f = focal(w, fov_deg)
     right = (np.arange(w) - w / 2.0) / f
@@ -128,6 +136,10 @@ def visible_pixels(depth_m, camera_to_world, fov_deg, boxes):
         if rect is None:
             continue
         r0, r1, c0, c1 = rect
+        if rows is not None:
+            r1 = min(r1, rows)
+            if r0 >= r1:
+                continue
         p = points[r0:r1, c0:c1] @ (np.linalg.inv(box_to_world) @ camera_to_world).T
         n = int(np.all((p[..., :3] >= lo) & (p[..., :3] <= hi), -1).sum())
         if n:

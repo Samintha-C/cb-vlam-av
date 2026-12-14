@@ -1,0 +1,131 @@
+# Closed-loop stage 4: SimLingo's features on every saved frame of the camera
+# label run, for the concept predictor (closed_loop/encode_simlingo.py).
+#
+# Each frame goes through SimLingo as its agent would see it on that tick: the
+# cropped camera image, its speed and its two route target points
+# (closed_loop/target_points.py). The model's forward is unchanged; hooks read
+# the image tokens its language model receives and the language model's hidden
+# states (prompt end, route queries, speed queries) at layers 6, 12, 18 and 24.
+# One cache per route -> $OUT/<route>.npz; a route already encoded is skipped,
+# so the job can be rerun after a stop. Afterwards
+# naut/closed-loop-concept-predictor.yaml trains the concept heads on them.
+#
+# Gated on the target point check: set TARGET_CHECK_RUN to the run dir of
+# naut/closed-loop-simlingo.yaml with RUNS=simlingo_log. The job first reruns
+# closed_loop/target_points.py on its logs, how far the rebuilt points lie from
+# SimLingo's own (its filtered GNSS pose, here the true pose), and stops unless
+# every route passes: within 1 m on at least 95% of its ticks. Otherwise the
+# prompts here aren't SimLingo's, and the rebuild needs SimLingo's pose filter.
+#
+# No CARLA: a Python 3.8 image with SimLingo's pins
+# (closed_loop/scripts/simlingo_requirements.txt, shared with the driving run)
+# plus OpenCV (its team_code/simlingo_utils.py imports cv2; the driving run's
+# headless build), its repo at the driving run's commit, and the checkpoint
+# and InternVL2-1B files the driving run downloaded to /sc-rwx-vol/cbvlam/simlingo/.
+#
+# GPUs: Ampere or newer (SimLingo runs in bfloat16), and not the fastest cards:
+# one frame at a time leaves an L40S or an A100 under NRP's 40%.
+# Sizing (requests == limits): the driving run (naut/closed-loop-simlingo.yaml,
+# 2026-12-14) peaked at 5.2 GiB of RAM with the CARLA server and SimLingo in one
+# container, loading the checkpoint on the CPU; 10 GiB. CPU: SimLingo's
+# preprocessing and Python overhead, about one core; 3. Time: up to 100 greedy
+# commentary tokens per frame, each a full language-model pass (SimLingo keeps
+# no cache): about 1.5-2 s per frame, 3,547 frames, 1.5-2 h; deadline 5 h.
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-simlingo-features
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-simlingo-features
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 18000
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-simlingo-features
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-GeForce-RTX-3090
+                      - NVIDIA-A10
+                      - NVIDIA-RTX-A5000
+                      - NVIDIA-L4
+                      - NVIDIA-RTX-4000-Ada-Generation
+      containers:
+        - name: encode
+          image: python:3.8.18-slim-bookworm
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              mkdir -p "$OUT"
+              exec > >(tee -a "$OUT/encode.log") 2>&1
+              echo "=== $(date -u +%FT%TZ) SimLingo features of $LABELS ==="
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates libglib2.0-0
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              echo "repo $(git -C /tmp/cb-vlam-av rev-parse --short HEAD)"
+              pip install -q --no-cache-dir --prefer-binary -r /tmp/cb-vlam-av/closed_loop/scripts/simlingo_requirements.txt \
+                "opencv-python-headless==4.2.0.34"
+              pip freeze > "$OUT/pip_freeze.txt"
+              echo "=== target point check on $TARGET_CHECK_RUN ==="
+              ( cd /tmp/cb-vlam-av && python -m closed_loop.target_points "$TARGET_CHECK_RUN"/*/simlingo_log/simlingo_log.jsonl )
+              SIMLINGO=/tmp/simlingo
+              git clone -q --filter=blob:none --no-checkout https://github.com/RenzKa/simlingo.git "$SIMLINGO"
+              git -C "$SIMLINGO" sparse-checkout set team_code simlingo_training
+              git -C "$SIMLINGO" checkout -q "$SIMLINGO_COMMIT"
+              export PYTHONPATH="$SIMLINGO:/tmp/cb-vlam-av"
+              export HF_HOME="$SIMLINGO_DIR/hf_home"
+              # SimLingo reads InternVL2-1B's files from pretrained/ under its working directory
+              mkdir -p /tmp/work
+              ln -sfn "$SIMLINGO_DIR/pretrained" /tmp/work/pretrained
+              cd /tmp/work
+              nvidia-smi --query-gpu=name,memory.total --format=csv
+              python -m closed_loop.encode_simlingo "$LABELS" "$OUT" --simlingo-commit "$SIMLINGO_COMMIT" \
+                --checkpoint "$SIMLINGO_DIR/RenzKa_simlingo/simlingo/checkpoints/epoch=013.ckpt/pytorch_model.pt"
+              echo "=== $(date -u +%FT%TZ) done: $(ls "$OUT"/*.npz | wc -l) route caches ==="
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: LABELS
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels_camera/20261212_111527_PST
+            - name: OUT
+              value: /sc-rwx-vol/cbvlam/closed_loop/simlingo_features/labels_camera_20261212_111527_PST
+            - name: SIMLINGO_COMMIT
+              value: 743b243afd6cf5ff51b9fa1f8cac86f22d569684
+            - name: SIMLINGO_DIR
+              value: /sc-rwx-vol/cbvlam/simlingo
+            - name: TARGET_CHECK_RUN        # fill in: the simlingo_log run's dir
+              value: /sc-rwx-vol/cbvlam/closed_loop/simlingo/SET_AFTER_THE_LOGGING_RUN
+          resources:
+            requests:
+              cpu: "3"
+              memory: "10Gi"
+              nvidia.com/gpu: 1
+            limits:
+              cpu: "3"
+              memory: "10Gi"
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol

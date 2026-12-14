@@ -1,0 +1,24 @@
+# SimLingo's pins (Python 3.8), from environment.yaml in RenzKa/simlingo at
+# 743b243, for every third-party module its agent and model code import
+# (team_code/ and simlingo_training/, read 2026-12-14). torch 2.2.0 from PyPI
+# brings its own CUDA 12.1 libraries. Used by scripts/run_routes.sh (SimLingo
+# driving) and naut/closed-loop-simlingo-features.yaml (SimLingo's features).
+torch==2.2.0
+torchvision==0.17.0
+transformers==4.46.3
+tokenizers==0.20.3
+huggingface-hub==0.27.0
+peft==0.13.2
+hydra-core==1.3.2
+omegaconf==2.3.0
+pytorch-lightning==2.4.0
+timm==0.9.16
+einops==0.7.0
+accelerate==1.0.1
+safetensors==0.5.2
+numpy==1.23.0
+scipy==1.10.1
+filterpy==1.4.5
+ujson==5.9.0
+pillow==10.2.0
+rdp==0.8

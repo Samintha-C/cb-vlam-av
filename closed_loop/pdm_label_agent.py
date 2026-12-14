@@ -33,7 +33,8 @@ and fills that tick's Scene.visible with the pixels the camera gives each
 vehicle, pedestrian and prop (camera_visibility.py), so the labels can be
 computed on what the camera sees (rule 1, STAGE4_DESIGN.md section 3). Lights
 and stop signs don't move: their pixels are counted after the run, from the
-saved depth frames (static_visibility.py).
+saved depth frames (frame_visibility.py, which also recounts every box in the
+rows SimLingo reads).
 
 Needs PDM-Lite's team_code on sys.path (run_routes.sh adds it) and
 IS_BENCH2DRIVE=1, as for the plain pdm_lite runs.

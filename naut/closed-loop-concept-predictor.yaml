@@ -1,0 +1,104 @@
+# Closed-loop stage 4: the direct concept predictor on SimLingo's features,
+# scored on held-out routes (closed_loop/STAGE4_DESIGN.md, section 7). CPU only.
+# Apply after naut/closed-loop-simlingo-features.yaml has finished.
+#
+# 1. closed_loop/frame_visibility.py recounts the camera's pixels on every saved
+#    frame of the camera label run in the rows SimLingo reads (it cuts off the
+#    image's bottom 4.8/16), from the depth frames and the town probe of
+#    naut/closed-loop-camera-static.yaml -> <route>/pdm_label/frame_visible.json;
+# 2. closed_loop/predictor_data.py builds the table: per frame tick, the labels
+#    the camera's clip could see, odometry, folds -> $OUT/table/;
+# 3. closed_loop/concept_predictor.py trains linear heads on each feature set:
+#    none (odometry alone, the no-image baseline), the image tokens' average
+#    over the whole image and per region, and the language model's hidden
+#    states at the prompt's end and on the route and speed queries, at
+#    several layers; route, family and town folds -> $OUT/visible_camera/<features>/<split>/.
+#    Linear heads first: they compare the feature sets on equal terms, and an
+#    MLP on the region features (16k inputs) would take hours on CPU.
+#
+# Sizing (requests == limits): the recount runs two depth counts per frame
+# (about 0.1 s each, 3,547 frames: ~15 min, one core, a frame at a time);
+# the table build took ~1 min in the taxonomy job. The heads: ~3,500 rows and
+# up to 16k inputs, 11 feature sets x 3 splits, each a few minutes with torch on
+# 4 threads. 4 CPU. RAM: one feature set of every route at once (the region
+# set is ~0.2 GB) plus torch, 4 GiB. Expect 1-2 h; deadline 4 h.
+#
+# Push closed_loop/ before applying: the pod clones the repo's HEAD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cbvlam-cl-concept-predictor
+  namespace: wenglab-interpretable-ai
+  labels:
+    experiment: cbvlam
+    task: closed-loop-concept-predictor
+spec:
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 14400
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        experiment: cbvlam
+        task: closed-loop-concept-predictor
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64"]
+      containers:
+        - name: predictor
+          image: pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -eo pipefail
+              OUT=/sc-rwx-vol/cbvlam/closed_loop/concept_predictor/$RUN
+              mkdir -p "$OUT"
+              exec > >(tee -a "$OUT/predictor.log") 2>&1
+              echo "=== $(date -u +%FT%TZ) concept predictor $RUN ==="
+              apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+              git clone -q --depth 1 https://github.com/Samintha-C/cb-vlam-av.git /tmp/cb-vlam-av
+              cd /tmp/cb-vlam-av
+              echo "repo $(git rev-parse --short HEAD)"
+              pip install -q --no-cache-dir "Pillow==10.4.0"
+              echo "=== 1/3 camera pixels in SimLingo's rows ==="
+              python -m closed_loop.frame_visibility "$PROBE" "$LABELS"
+              echo "=== 2/3 table ==="
+              python -m closed_loop.predictor_data "$LABELS" "$OUT/table"
+              echo "=== 3/3 heads ==="
+              python -m closed_loop.concept_predictor "$OUT/table" "$FEATURES" "$OUT" --heads linear --threads 4 \
+                --features "$FEATURE_SETS"
+              echo "=== $(date -u +%FT%TZ) done ==="
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: RUN
+              value: "simlingo_v1"
+            - name: LABELS
+              value: /sc-rwx-vol/cbvlam/closed_loop/labels_camera/20261212_111527_PST
+            - name: PROBE
+              value: /sc-rwx-vol/cbvlam/closed_loop/static_probe/20261212_173712_PST
+            - name: FEATURES
+              value: /sc-rwx-vol/cbvlam/closed_loop/simlingo_features/labels_camera_20261212_111527_PST
+            - name: FEATURE_SETS
+              value: "none,image,image_regions,prompt_end@6,prompt_end@12,prompt_end@18,prompt_end@24,route_queries@12,route_queries@24,speed_queries@12,speed_queries@24"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "4Gi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          volumeMounts:
+            - name: sc-rwx-vol
+              mountPath: /sc-rwx-vol
+      volumes:
+        - name: sc-rwx-vol
+          persistentVolumeClaim:
+            claimName: sc-rwx-vol

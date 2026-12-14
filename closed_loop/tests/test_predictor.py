@@ -1,4 +1,4 @@
-"""Offline checks for the concept predictor: visible-Scene labels (rule 1), the table builder, the trainer, the encoder's pooling.
+"""Offline checks for the concept predictor: visible-Scene labels (rule 1), the camera recount, the table builder, SimLingo's target points and feature caches, the trainer.
 
 Run from the repo root:  python closed_loop/tests/test_predictor.py
 
@@ -21,7 +21,7 @@ from PIL import Image
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from closed_loop import camera_visibility as V, concept_predictor as P, dataset, encode_frames, extract, predictor_data as D, schema, static_visibility as S  # noqa: E402
+from closed_loop import camera_visibility as V, concept_predictor as P, dataset, encode_simlingo, extract, frame_visibility as S, predictor_data as D, schema, target_points as TP  # noqa: E402
 from closed_loop.scene import Ego, History, Light, Obj, Route, Scene, StopSign, dumps, scene_from_dict  # noqa: E402
 
 N_ROUTE = 200
@@ -101,14 +101,15 @@ def test_odometry_pads_the_history():
     assert len(D.odometry(_scene())) == 2 + 2 * D.HISTORY_SAMPLES
 
 
-def _write_run(run, rid, n_ticks, seen_at, lights=(), sensors=("camera", "lidar"), static=None):
+def _write_run(run, rid, n_ticks, seen_at, lights=(), sensors=("camera", "lidar"), recount=None):
     """A fake camera label run: one route, the ego 1 m per tick along +x from 20 m,
     a pedestrian standing in its path at 60 m, and PDM-Lite's planner reporting a
     lane change to the left 20 m ahead. Ticks that are multiples of 5 carry
     visibility records from the sensors given; the camera sees the pedestrian
     only on the ticks in seen_at, the lidar always; no sensor sees the lights.
-    static: static_visibility's light and stop-sign pixels per frame tick
-    ({tick: [[id, n], ...]}; none seen by default); False writes no file."""
+    recount: frame_visibility's camera record, the pedestrian as the camera saw
+    it plus these light and stop-sign pixels per frame tick ({tick: [[id, n],
+    ...]}; none by default); False writes no frame_visible.json."""
     d = os.path.join(run, str(rid), "pdm_label")
     os.makedirs(d)
     route = _route()
@@ -133,9 +134,11 @@ def _write_run(run, rid, n_ticks, seen_at, lights=(), sensors=("camera", "lidar"
                                         "infractions": {}}]}}
     with open(os.path.join(d, "results.json"), "w") as f:
         json.dump(res, f)
-    if "camera" in sensors and static is not False:
-        with open(os.path.join(d, "static_visible.json"), "w") as f:
-            json.dump({str(t): (static or {}).get(t, []) for t in range(0, n_ticks, 5)}, f)
+    if "camera" in sensors and recount is not False:
+        frames = {str(t): ([[5, 30]] if t in seen_at else []) + (recount or {}).get(t, [])
+                  for t in range(0, n_ticks, 5)}
+        with open(os.path.join(d, "frame_visible.json"), "w") as f:
+            json.dump({"rows": 359, "frames": frames}, f)
 
 
 def test_table_build_labels_what_the_clip_saw():
@@ -207,33 +210,40 @@ def test_table_build_with_a_camera_only_run():
         shutil.rmtree(tmp)
 
 
-def test_table_build_takes_light_pixels_from_static_visibility():
-    """The agent's own light record is replaced by static_visibility's; a camera
-    route without static_visible.json stops the build."""
+def _edit_camera_record(log, edit):
+    """Rewrite the agent's own camera record in a Scene log: edit(tick, record) gives the new one."""
+    lines = [json.loads(l) for l in open(log)]
+    for l in lines:
+        if l.get("visible") and "camera" in l["visible"]:
+            l["visible"]["camera"] = edit(l["tick"], l["visible"]["camera"])
+    with open(log, "w") as f:
+        f.write("".join(json.dumps(l) + "\n" for l in lines))
+
+
+def test_table_build_takes_camera_pixels_from_frame_visibility():
+    """The agent's own camera record is replaced by frame_visibility's recount; a
+    camera route without frame_visible.json stops the build."""
     tmp = tempfile.mkdtemp()
     try:
-        # the light is red at the ego's lane from tick 0; static_visibility sees it on ticks 0 and 5 only
+        # the light is red at the ego's lane from tick 0; the recount sees it on ticks 0 and 5 only
         _write_run(os.path.join(tmp, "run"), 101, 10, seen_at={0}, lights=[RED], sensors=("camera",),
-                   static={0: [[RED.id, 50]], 5: [[RED.id, 5]]})
+                   recount={0: [[RED.id, 50]], 5: [[RED.id, 5]]})
         sc = os.path.join(tmp, "run", "101", "pdm_label")
         log = glob.glob(os.path.join(sc, "scenes_*.jsonl"))[0]
-        lines = open(log).read().splitlines()
-        lines = [l.replace('"camera": [', '"camera": [[%d, 900], ' % RED.id, 1) if '"camera": [' in l else l
-                 for l in lines]    # the agent claimed the light on every frame
-        open(log, "w").write("\n".join(lines) + "\n")
+        _edit_camera_record(log, lambda t, rec: [[RED.id, 900]] + rec)   # the agent claimed the light on every frame
         a, m = D.build(os.path.join(tmp, "run"), os.path.join(tmp, "out"), log=lambda *x: None)
         light = schema._OFFSETS["light_state_ego_lane"]
         by_tick = {int(t): i for i, t in enumerate(a["tick"])}
         full, cam = a["full"][by_tick[5]], a["visible_camera"]
         assert not np.array_equal(cam[by_tick[0]], cam[by_tick[5]])      # 50 px seen, 5 px not
         assert np.array_equal(cam[by_tick[0], light:light + 4], full[light:light + 4])
-        os.remove(os.path.join(sc, "static_visible.json"))
+        os.remove(os.path.join(sc, "frame_visible.json"))
         try:
             D.build(os.path.join(tmp, "run"), os.path.join(tmp, "out2"), log=lambda *x: None)
         except ValueError as e:
-            assert "static_visible.json" in str(e), e
+            assert "frame_visible.json" in str(e), e
         else:
-            raise AssertionError("a camera route without static_visible.json should stop the build")
+            raise AssertionError("a camera route without frame_visible.json should stop the build")
     finally:
         shutil.rmtree(tmp)
 
@@ -263,45 +273,82 @@ def test_stop_marking_and_lamp_facing():
     assert V.faces(V.pose(6.0, 2.5, 3.0, 0.0), cam, 0.0)      # ahead and to the side: 25 degrees
 
 
-def test_static_visibility_counts_a_light_that_faces_the_camera():
-    """End to end on a fake run: depth PNGs as the agent writes them (CARLA's B, G, R
-    bytes through OpenCV), a probe file, the Scene light matched by its pole."""
+def _write_frame(d, t, cam, wall_x):
+    """A saved frame as the label agent writes it: a 200 x 100 depth PNG of a wall
+    at x = wall_x (CARLA's B, G, R bytes through OpenCV) and camera.json."""
+    os.makedirs(os.path.join(d, "frames", str(t)))
+    v = np.round((wall_x - cam[0, 3]) / V.FAR_M * (256.0 ** 3 - 1)) * np.ones((100, 200))
+    low, mid, high = v % 256, (v // 256) % 256, v // 65536
+    Image.fromarray(np.stack([low, mid, high], -1).astype(np.uint8)).save(   # PNG R = CARLA's R
+        os.path.join(d, "frames", str(t), "simlingo_front_depth.png"))
+    with open(os.path.join(d, "frames", str(t), "camera.json"), "w") as f:
+        json.dump({"camera_to_world": cam.tolist(), "width": 200, "height": 100, "fov": 90}, f)
+
+
+def _write_probe(tmp, map_name, lights=()):
+    os.makedirs(os.path.join(tmp, "probe"), exist_ok=True)
+    with open(os.path.join(tmp, "probe", "static_Town.json"), "w") as f:
+        json.dump({"map_name": map_name, "stop_signs": [], "lights": list(lights)}, f)
+    return S.load_probe(os.path.join(tmp, "probe"))
+
+
+def test_frame_visibility_counts_a_light_that_faces_the_camera():
+    """End to end on a fake run: depth PNGs, a probe file, the Scene light matched by its pole."""
     tmp = tempfile.mkdtemp()
     try:
         run = os.path.join(tmp, "run")
-        _write_run(run, 101, 10, seen_at=set(), lights=[RED], sensors=("camera",), static=False)
+        _write_run(run, 101, 10, seen_at=set(), lights=[RED], sensors=("camera",), recount=False)
         d = os.path.join(run, "101", "pdm_label")
         for t in (0, 5):                     # a wall at x = 42, the light's pole, seen from 2 m up
-            os.makedirs(os.path.join(d, "frames", str(t)))
             cam = _camera_at(20.0 + t, 0.0, 0.0)
             cam[2, 3] = 2.0
-            v = np.round((42.0 - cam[0, 3]) / V.FAR_M * (256.0 ** 3 - 1)) * np.ones((100, 200))
-            low, mid, high = v % 256, (v // 256) % 256, v // 65536
-            Image.fromarray(np.stack([low, mid, high], -1).astype(np.uint8)).save(   # PNG R = CARLA's R
-                os.path.join(d, "frames", str(t), "simlingo_front_depth.png"))
-            with open(os.path.join(d, "frames", str(t), "camera.json"), "w") as f:
-                json.dump({"camera_to_world": cam.tolist(), "width": 200, "height": 100, "fov": 90}, f)
-        route_name = json.loads(open(glob.glob(os.path.join(d, "scenes_*.jsonl"))[0]).readline())["map_name"]
+            _write_frame(d, t, cam, 42.0)
         head = {"box_to_world": V.pose(42.0, 3.0, 5.0, 0.0).tolist(), "extent": [0.3, 0.3, 0.6]}
 
         def probe(lane_yaw, x=42.0):
-            os.makedirs(os.path.join(tmp, "probe"), exist_ok=True)
-            with open(os.path.join(tmp, "probe", "static_Town.json"), "w") as f:
-                json.dump({"map_name": route_name, "stop_signs": [], "lights": [
-                    {"id": 1, "x": x, "y": 3.0, "z": 5.0, "lane_yaw_deg": [lane_yaw], "heads": [head]}]}, f)
-            return S.load_probe(os.path.join(tmp, "probe"))
+            return _write_probe(tmp, _route().map_name, [
+                {"id": 1, "x": x, "y": 3.0, "z": 5.0, "lane_yaw_deg": [lane_yaw], "heads": [head]}])
 
-        out, n = S.route(os.path.join(run, "101"), probe(0.0))      # lamps face -x: the camera
+        out, n, _ = S.route(os.path.join(run, "101"), probe(0.0))      # lamps face -x: the camera
         assert set(out) == {"0", "5"} and out["0"][0][0] == RED.id and out["0"][0][1] > 20, out
-        assert n["frames"] == 2 and n["light_after"] == 2, n
-        out, n = S.route(os.path.join(run, "101"), probe(180.0))    # the same head, facing away
-        assert out == {"0": [], "5": []} and n["light_after"] == 0, out
+        assert n["frames"] == 2 and n["light_rows"] == 2, n
+        out, n, _ = S.route(os.path.join(run, "101"), probe(180.0))    # the same head, facing away
+        assert out == {"0": [], "5": []} and n["light_rows"] == 0, out
         try:
             S.route(os.path.join(run, "101"), probe(0.0, x=50.0))
         except ValueError as e:
             assert "not in the probe" in str(e)
         else:
             raise AssertionError("a Scene light the probe doesn't have should stop the script")
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_frame_visibility_drops_an_actors_pixels_below_simlingos_rows():
+    """An actor keeps the agent's own count minus the pixels the rebuilt box puts
+    below SimLingo's rows: the pedestrian 3 m ahead of a camera 2 m up reaches
+    the image's bottom rows. Where the rebuilt box doesn't reproduce the
+    agent's count (a mesh prop's offset box), the count stays uncut."""
+    tmp = tempfile.mkdtemp()
+    try:
+        run = os.path.join(tmp, "run")
+        _write_run(run, 101, 10, seen_at={0, 5}, sensors=("camera",), recount=False)
+        d = os.path.join(run, "101", "pdm_label")
+        cam = _camera_at(57.0, 0.0, 0.0)
+        cam[2, 3] = 2.0
+        for t in (0, 5):                     # a wall at x = 60, through the pedestrian
+            _write_frame(d, t, cam, 60.0)
+        depth = S.read_depth(os.path.join(d, "frames", "0", "simlingo_front_depth.png"))
+        ped = S.actor_boxes(_scene(objects=[_ped(60.0)]))
+        whole = V.visible_pixels(depth, cam, 90.0, ped)[5]
+        seen = V.visible_pixels(depth, cam, 90.0, ped, rows=V.simlingo_rows(100))[5]
+        assert 0 < seen < whole and whole > 30 + S.AGREE_PX, (seen, whole)
+        log = glob.glob(os.path.join(d, "scenes_*.jsonl"))[0]
+        # the agent's count: tick 0, 4 px more than the rebuilt box (it agrees); tick 5, 30 px (it doesn't)
+        _edit_camera_record(log, lambda t, rec: [[5, whole + 4]] if t == 0 else rec)
+        out, n, _ = S.route(os.path.join(run, "101"), _write_probe(tmp, _route().map_name))
+        assert out == {"0": [[5, seen + 4]], "5": [[5, 30]]}, out
+        assert n["actor_live"] == 2 and n["actor_uncut"] == 1, n
     finally:
         shutil.rmtree(tmp)
 
@@ -454,6 +501,18 @@ def test_slot_probs_decode_back():
         assert schema.decode(P.slot_probs(zs)[0]) == c
 
 
+def _write_cache(path, ticks, image, key):
+    """An encode_simlingo cache whose whole-image features are image (M, D); the
+    other features hold their position (layer, region) in every value."""
+    m, dim = image.shape
+    regions = np.broadcast_to(np.arange(1, 9, dtype=np.float32)[None, :, None], (m, 8, dim))
+    layers = np.broadcast_to(np.arange(4, dtype=np.float32)[None, :, None], (m, 4, dim))
+    np.savez(path, tick=ticks, image=np.concatenate([np.asarray(image, np.float32)[:, None], regions], 1),
+             prompt_end=layers, route_queries=layers + 10, speed_queries=layers + 20,
+             token_names=np.asarray(encode_simlingo.token_names()), layers=np.asarray(encode_simlingo.LAYERS),
+             key=json.dumps(key))
+
+
 def test_predictor_learns_what_its_features_show():
     """Features that are the label slots plus noise: every concept is predictable,
     every tick is predicted once, by heads that never saw its route."""
@@ -466,10 +525,8 @@ def test_predictor_learns_what_its_features_show():
         for r in range(15):                                     # 5 routes per fold; fewer leave too few to fit
             ticks = np.arange(0, 600, 10)                       # a frame every 0.5 s
             slots = np.stack([schema.encode(_random_concepts(rng)) for _ in ticks])
-            tokens = (slots + 0.1 * rng.randn(*slots.shape))[:, None, None, :]
-            np.savez(os.path.join(tmp, "{}.npz".format(r)), tick=ticks, tokens=tokens.astype(np.float16),
-                     cameras=np.asarray(["CAM_FRONT"]), token_names=np.asarray(["cls"]),
-                     key=json.dumps({"model": "test", "frames": str(r)}))
+            _write_cache(os.path.join(tmp, "{}.npz".format(r)), ticks, slots + 0.1 * rng.randn(*slots.shape),
+                         {"checkpoint": "test", "frames": str(r), "scene_log": str(r)})
             t["route"] += [r] * len(ticks)
             t["tick"] += list(ticks)
             t["clip_ticks"] += list(ticks[D.clip_frames(ticks, ticks)])
@@ -480,7 +537,7 @@ def test_predictor_learns_what_its_features_show():
         table["full"] = table["full"].astype(np.float32)
         for k in D.DISTANCES:
             table[k] = rng.uniform(0, 60, len(table["tick"])).astype(np.float32)
-        feats = P.load_features(tmp)
+        feats = P.load_features(tmp, "image")
         rows = P.scored_rows(table, feats, table["full"])
         assert len(rows) == len(table["tick"])
         X = P.design(table, feats, rows)
@@ -490,9 +547,9 @@ def test_predictor_learns_what_its_features_show():
         assert np.array_equal(X[i1, d:2 * d], X[i0, :d])        # the earlier frame of tick 10 is tick 0's
         assert np.array_equal(X[i0, d:2 * d], X[i0, :d])        # the first frame has none: itself
         args = argparse.Namespace(seed=0)
-        m = P.run(table, feats, "full", "route", "linear", os.path.join(tmp, "out"), args,
+        m = P.run(table, feats, "full", "image", "route", "linear", os.path.join(tmp, "out"), args,
                   torch.device("cpu"), log=lambda *x: None)
-        o = np.load(os.path.join(tmp, "out", "full", "route", "linear.npz"))
+        o = np.load(os.path.join(tmp, "out", "full", "image", "route", "linear.npz"))
         assert o["probs"].shape == (len(rows), schema.N_SLOTS) and (o["probs"].sum(1) > 0).all()
         for c in schema.NAMES:
             assert m["against"]["full"][c]["accuracy"] > 0.9, (c, m["against"]["full"][c])   # majority ~0.3
@@ -507,43 +564,133 @@ def test_predictor_learns_what_its_features_show():
         shutil.rmtree(tmp)
 
 
-def test_pool_tokens_averages_each_region():
-    h, w, dim = 4, 8, 5
-    for registers in (0, 4):
-        hidden = torch.randn(2, 1 + registers + h * w, dim)
-        out = encode_frames.pool_tokens(hidden, (h, w), grid=(2, 4))
-        assert out.shape == (2, 1 + 8, dim)
-        patches = hidden[:, 1 + registers:].reshape(2, h, w, dim)
-        assert torch.allclose(out[:, 0], hidden[:, 0])
-        assert torch.allclose(out[:, 1], patches[:, :2, :2].mean((1, 2)), atol=1e-6)      # region r0c0
-        assert torch.allclose(out[:, 8], patches[:, 2:, 6:].mean((1, 2)), atol=1e-6)      # region r1c3
-    assert encode_frames.token_names((2, 4))[1:3] == ["r0c0", "r0c1"]
-
-
-def test_caches_record_what_they_were_made_from():
+def test_feature_sets_by_name():
     tmp = tempfile.mkdtemp()
     try:
-        frame = os.path.join(tmp, "101", "pdm_label", "frames", "0", "CAM_FRONT.jpg")
-        os.makedirs(os.path.dirname(frame))
-        with open(frame, "wb") as f:
-            f.write(b"x" * 10)
-        key = encode_frames.cache_key(os.path.join(tmp, "101"), "m", "main", ["CAM_FRONT"])
-        with open(frame, "wb") as f:                            # the frame rendered again
-            f.write(b"x" * 11)
-        again = encode_frames.cache_key(os.path.join(tmp, "101"), "m", "main", ["CAM_FRONT"])
-        assert key["frames"] != again["frames"] and dict(key, frames=0) == dict(again, frames=0)
-        feats = os.path.join(tmp, "feats")
-        os.makedirs(feats)
-        for r, model in ((1, "m"), (2, "other")):
-            np.savez(os.path.join(feats, "{}.npz".format(r)), tick=np.arange(2), tokens=np.zeros((2, 1, 1, 3)),
-                     cameras=np.asarray(["CAM_FRONT"]), token_names=np.asarray(["cls"]),
-                     key=json.dumps(dict(key, model=model)))
+        _write_cache(os.path.join(tmp, "1.npz"), np.arange(3), np.ones((3, 5)), {"checkpoint": "a", "frames": "1", "scene_log": "1"})
+        z = np.load(os.path.join(tmp, "1.npz"))
+        assert P.feature_set(z, "none").shape == (3, 0)
+        assert np.array_equal(P.feature_set(z, "image"), np.ones((3, 5)))
+        assert P.feature_set(z, "image_regions").shape == (3, 45)
+        assert (P.feature_set(z, "prompt_end@12") == 1).all()          # LAYERS[1]
+        assert (P.feature_set(z, "speed_queries@24") == 23).all()      # LAYERS[3], speed_queries = layer + 20
+        both = P.feature_set(z, "image+route_queries@6")
+        assert both.shape == (3, 10) and (both[:, 5:] == 10).all()
+        _write_cache(os.path.join(tmp, "2.npz"), np.arange(3), np.ones((3, 5)), {"checkpoint": "b", "frames": "2", "scene_log": "2"})
         try:
-            P.load_features(feats)
+            P.load_features(tmp, "image")
         except ValueError:
             pass
         else:
-            raise AssertionError("caches from two encoders should not load together")
+            raise AssertionError("caches from two SimLingo checkpoints should not load together")
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_simlingo_image_tokens_pool_by_region():
+    """The 512 tokens are two 16 x 16 tiles, each row by row, the left tile first:
+    region r0c2 is the right tile's top-left quarter."""
+    tile, row, col = np.meshgrid(np.arange(2), np.arange(16), np.arange(16), indexing="ij")
+    tokens = np.stack([tile, row, col], -1).reshape(512, 3).astype(np.float32)
+    out = encode_simlingo.pool_image(tokens)
+    assert out.shape == (9, 3) and np.allclose(out[0], [0.5, 7.5, 7.5])
+    names = encode_simlingo.token_names()
+    assert np.allclose(out[names.index("r0c0")], [0, 3.5, 3.5])
+    assert np.allclose(out[names.index("r0c2")], [1, 3.5, 3.5])
+    assert np.allclose(out[names.index("r1c3")], [1, 11.5, 11.5])
+
+
+def test_simlingo_prompt_and_cache_key():
+    sc = _scene(x=20.0)                                        # yaw 0, velocity (8, 0)
+    assert encode_simlingo.forward_speed(sc.ego) == 8.0
+    sc.ego.yaw_deg = 180.0                                     # the same velocity, the car facing back
+    assert np.isclose(encode_simlingo.forward_speed(sc.ego), -8.0)
+    assert encode_simlingo.prompt(8.04) == ("Current speed: 8.0 m/s. Target waypoint: <TARGET_POINT><TARGET_POINT>. "
+                                           "What should the ego do next?")
+    tmp = tempfile.mkdtemp()
+    try:
+        d = os.path.join(tmp, "101", "pdm_label")
+        os.makedirs(os.path.join(d, "frames", "0"))
+        frame = os.path.join(d, "frames", "0", "simlingo_front.jpg")
+        for path in (frame, os.path.join(d, "scenes_R.jsonl"), os.path.join(tmp, "ckpt.pt")):
+            with open(path, "wb") as f:
+                f.write(b"x" * 10)
+        shared = encode_simlingo.settings(os.path.join(tmp, "ckpt.pt"), "abc", "def")
+        key = encode_simlingo.cache_key(os.path.join(tmp, "101"), shared)
+        with open(frame, "wb") as f:                            # the frame rendered again, same size
+            f.write(b"y" * 10)
+        again = encode_simlingo.cache_key(os.path.join(tmp, "101"), shared)
+        assert key["frames"] != again["frames"] and dict(key, frames=0) == dict(again, frames=0)
+        assert len(shared["code"]) == 40 and shared["checkpoint"][1] == encode_simlingo.digest(os.path.join(tmp, "ckpt.pt"))
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_simlingos_rows():
+    """SimLingo reads the top 359 of 512 rows; visible_pixels can count only those.
+    The wall of test_camera_visibility: rows 0-49 are the wall's upper half."""
+    assert V.simlingo_rows(512) == 359 and V.simlingo_rows(100) == 70
+    depth = np.full((100, 200), 10.0)
+    e = (0.5, 1.03, 1.03)
+    whole = V.visible_pixels(depth, np.eye(4), 90.0, [V.box("b", _at(10.0, 0.0, 0.0), e)])["b"]
+    top = V.visible_pixels(depth, np.eye(4), 90.0, [V.box("b", _at(10.0, 0.0, 0.0), e)], rows=50)["b"]
+    assert top == 23 * 11 and whole == 23 * 23, (top, whole)       # 23 columns; 11 rows above the centre
+    assert V.visible_pixels(depth, np.eye(4), 90.0, [V.box("low", _at(10.0, 0.0, -3.0), e)], rows=50) == {}
+
+
+def test_downsample_keeps_simlingos_route_points():
+    """downsample_route's branches: the first point, every 50+ m, into and out of a
+    junction, each lane-change point (but not the point after one), the last."""
+    xyz = [[float(i), 0.0, 0.0] for i in range(200)]
+    commands = ["LANEFOLLOW"] * 120 + ["LEFT"] * 20 + ["LANEFOLLOW"] * 30 + ["CHANGELANELEFT"] * 3 + ["LANEFOLLOW"] * 27
+    assert TP.downsample(xyz, commands) == [0, 52, 104, 120, 140, 170, 171, 172, 199]
+
+
+def test_planner_drops_reached_points():
+    """It drops up to the farthest point within 7.5 m and always keeps two; the
+    target points are its second and third, in the car's frame (x forward, y right)."""
+    pl = TP.Planner([[0.0, 0, 0], [10.0, 0, 0], [20.0, 0, 0], [30.0, 0, 0], [100.0, 0, 0]])
+    first = lambda r: [p[0] for p in TP.targets(r)]
+    assert first(pl.step(0.0, 0.0)) == [10.0, 20.0]
+    assert first(pl.step(4.0, 0.0)) == [20.0, 30.0]          # 10 m is 6 m away
+    assert first(pl.step(26.0, 0.0)) == [30.0, 100.0]        # 20 m (6 away) goes, though 30 m is nearer
+    assert first(pl.step(29.0, 0.0)) == [100.0, 100.0] and len(pl.route) == 2
+    assert np.allclose(TP.ego_frame([10.0, 15.0], 10.0, 5.0, 90.0), [10.0, 0.0])   # facing +y: 10 m ahead
+    assert np.allclose(TP.ego_frame([0.0, 5.0], 10.0, 5.0, 90.0), [0.0, 10.0])     # -x is to its right
+
+
+def test_target_points_on_a_scene_log_and_the_check():
+    """A straight 200 m route keeps points 0, 52, 104, 156 and 199; from 20 m the
+    targets are 52 and 104. check() on a log of the same drive finds no error."""
+    scenes = [_scene(x=20.0 + 2 * t, tick=t) for t in range(20)]
+    tps = TP.for_scenes(_route(), scenes)
+    assert np.allclose(tps[0], [[32.0, 0.0], [84.0, 0.0]])
+    assert np.allclose(tps[19], [[104.0 - 58.0, 0.0], [156.0 - 58.0, 0.0]])    # 52 m was 6 m away at tick 15
+    tmp = tempfile.mkdtemp()
+    try:
+        r = _route()
+        log = os.path.join(tmp, "simlingo_log.jsonl")
+        keep = TP.downsample([[x, y, 0.0] for x, y in r.xy], r.commands)
+        with open(log, "w") as f:
+            f.write(json.dumps({"kind": "route", "points": [[x, y, 0.0, c] for (x, y), c in zip(r.xy, r.commands)]}) + "\n")
+            f.write(json.dumps({"kind": "plan", "points": [[r.xy[i][0], r.xy[i][1], 0.0, "LANEFOLLOW"] for i in keep]}) + "\n")
+            for s in scenes:
+                f.write(json.dumps({"kind": "tick", "tick": s.tick, "x": s.ego.x, "y": s.ego.y, "yaw_deg": 0.0,
+                                    "target_points": tps[s.tick], "prompt": ""}) + "\n")
+        same_plan, err = TP.check(log)
+        assert same_plan and len(err) == 20 and err.max() < 1e-9, (same_plan, err)
+        TP.main([log])                                          # passes: no exit
+        lines = open(log).read().splitlines()                   # SimLingo's points 5 m off on every tick
+        ticks = [json.loads(l) for l in lines[2:]]
+        for t in ticks:
+            t["target_points"] = [[x + 5.0, y] for x, y in t["target_points"]]
+        open(log, "w").write("\n".join(lines[:2] + [json.dumps(t) for t in ticks]) + "\n")
+        try:
+            TP.main([log])
+        except SystemExit as e:
+            assert e.code == 1
+        else:
+            raise AssertionError("a route whose target points are 5 m off should fail the check")
     finally:
         shutil.rmtree(tmp)
 

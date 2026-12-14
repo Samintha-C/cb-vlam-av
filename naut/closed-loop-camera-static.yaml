@@ -11,8 +11,12 @@
 #    any nearby mesh named stop -> /sc-rwx-vol/cbvlam/closed_loop/static_probe/<ts>/;
 # 2. counts, on every saved frame of both camera runs, the pixels on light heads
 #    whose lamps face the camera and, per the map's stop records, on a painted
-#    stop's road area or a pole sign's mesh (closed_loop/static_visibility.py) -> <route>/pdm_label/static_visible.json,
-#    which predictor_data uses in place of the agent's own light and stop records.
+#    stop's road area or a pole sign's mesh (then closed_loop/static_visibility.py,
+#    now closed_loop/frame_visibility.py, which also recounts every box in the
+#    rows SimLingo reads) -> <route>/pdm_label/frame_visible.json,
+#    which predictor_data uses in place of the agent's own camera record.
+# Ran 2026-12-12 (probe: static_probe/20261212_173712_PST); the recount now
+# runs in naut/closed-loop-concept-predictor.yaml.
 # Before that it puts route 27529 into the full run: the full run's attempt
 # failed (the server hung loading Town04) and moves to <full run>/_failed/27529;
 # the check run's copy (same commit, completed) takes its place.
@@ -103,7 +107,7 @@ spec:
               echo "=== 2/2 light and stop-sign visibility ==="
               for RUN in "$FULL" "$CHECK"; do
                 echo "--- $RUN"
-                python -m closed_loop.static_visibility "$OUT" "$RUN"
+                python -m closed_loop.frame_visibility "$OUT" "$RUN"
               done
           env:
             - name: PYTHONUNBUFFERED

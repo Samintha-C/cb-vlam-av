@@ -226,11 +226,27 @@ agent. Two rules were wrong:
 Lights and stop signs don't move, so the fix doesn't rerun the GPU job. A
 probe of each town (`scripts/probe_static.py`, CARLA without rendering)
 records the head boxes, the light's lane direction, each stop's lane and the
-meshes near it, and `static_visibility.py` counts their pixels on every saved
-frame from its depth image and camera pose, into
-`<route>/pdm_label/static_visible.json`. The table build uses those in place
-of the agent's light and stop records, and stops on a camera route without
-the file. The label agent now counts only the actors (`naut/closed-loop-camera-static.yaml`).
+meshes near it, and a script (now `frame_visibility.py`) counts their pixels
+on every saved frame from its depth image and camera pose. The label agent
+now counts only the actors (`naut/closed-loop-camera-static.yaml`).
+
+**SimLingo's rows (2026-12-14).** SimLingo, the predictor's encoder (section
+7), cuts the bottom 4.8/16 of the camera image (359 of 512 rows, about 7 m of
+road ahead), so what the camera's labels may use is what those rows show.
+`frame_visibility.py` recounts every saved frame in them, into
+`<route>/pdm_label/frame_visible.json`, which the table build uses in place
+of the agent's whole camera record (and stops on a camera route without it):
+- lights and stops: their pixels in the rows, from the probe's boxes as above;
+- vehicles and pedestrians: the agent's own count minus the pixels their
+  box, rebuilt from the Scene log, puts below the rows, where the rebuilt box
+  reproduces the agent's count on that frame (it does to the pixel on the
+  check run's frames);
+- props: the agent's own count, uncut. The log has no bounding-box offset,
+  which the agent used, and a mesh prop's box sits off its origin (8 of 25
+  seen props on route 24294's check frames don't match), so the bottom strip
+  can't be located. The recount's summary gives how many seen props this
+  leaves uncut.
+The cut mostly removes painted stop markings and low props next to the car.
 
 The ids are the Scene's own by construction (a Scene light is matched to the
 probe's by its pole, a stop sign by its stop point), so the id question above
@@ -642,21 +658,38 @@ perception from cameras is weak, avoids the rules' hard thresholds, and costs
 far less to build. Both forms share the labels and the head, so the
 comparison is on per-concept accuracy, driving score, edit obedience and the
 rate of impossible concept combinations. A driving VLA trained in CARLA
-could serve as the direct form's encoder **(open; weights and license not
-checked)**.
+could serve as the direct form's encoder: SimLingo, from 2026-12-14 (below;
+its license is not checked **(open)**).
 
-**As built: the direct form (2026-12-11).** Nothing has run on images yet;
-the camera label run doesn't exist.
-- `encode_frames.py` runs DINOv2-base once over every frame (SimLingo's
-  1024 x 512 camera, resized to 1008 x 504; 896 x 504 when the rig was
-  Bench2Drive's six cameras) and caches, per camera, the class token and the patch tokens
-  averaged over a 2 x 4 grid of image regions. Each cache records what it
-  was made from (model and revision, image size, grid, cameras, every
-  frame's name and size), and a cache that doesn't match is not reused.
+**As built: the direct form (2026-12-11; the encoder 2026-12-14).**
+- The encoder is SimLingo (RenzKa/simlingo, CVPR 2025: InternVL2-1B
+  fine-tuned on PDM-Lite data), which drives Bench2Drive routes in our
+  harness from the camera the label runs record (DS mean 74 on the 7 routes
+  of `naut/closed-loop-pdm-lite.yaml`, 2026-12-14). `encode_simlingo.py`
+  feeds each saved frame through it as its agent would on that tick (the
+  cropped image as two 448 tiles, its speed, its two route target points
+  rebuilt from the Scene log by `target_points.py`) and caches, per frame,
+  the image tokens its language model receives (averaged over the image
+  and over a 2 x 4 grid of regions) and the language model's hidden states
+  on the prompt's last token, the 20 route queries and the 10 speed queries,
+  at layers 6, 12, 18 and 24, with its commentary and predicted waypoints.
+  Each cache records what it was made from (SimLingo's commit and
+  checkpoint, InternVL2-1B's revision, every frame's name and size, the
+  Scene log), and a cache that doesn't match stops the run. It replaced a
+  frozen DINOv2 (`encode_frames.py`, never run): SimLingo's features are
+  the ones that drive, so a concept read from them is one the driver has.
+- The target points come from the car's true pose, SimLingo's own from its
+  filtered GNSS: `target_points.check` measures the difference on a run of
+  the logging agent (`simlingo_log_agent.py`, RUNS=simlingo_log), and the
+  encoder's job waits for it (within 1 m on 95% of each route's ticks). The
+  encoder runs the model in eval mode, so the checkpoint's LoRA dropout
+  (0.1), active while SimLingo drives, is off: the features are the ones
+  dropout averages over, not one random draw per tick.
 - `concept_predictor.py` trains one head per concept, linear or one hidden
-  layer, on the tick's tokens, the tokens of the frame 0.5 s earlier, and
-  the odometry block (ego speed, acceleration, 3 s of speed and heading
-  history). Losses follow the slot type as above. Each head keeps the weight
+  layer, on one named feature set (or none: the odometry-only baseline) of
+  the tick's frame and of the frame 0.5 s earlier, and the odometry block
+  (ego speed, acceleration, 3 s of speed and heading history). Every feature
+  set is scored on the same ticks. Losses follow the slot type as above. Each head keeps the weight
   decay and epoch with its lowest loss on the validation fold.
 - It scores every tick out of fold (route, family and town folds, as the
   taxonomy experiment), per concept: accuracy, balanced accuracy, the
@@ -829,7 +862,7 @@ sees but no class matches becomes an unknown obstacle.
   visible-Scene labels (`predictor_data.py`, section 3).
 - Built (2026-12-12), not run: SimLingo's front camera and a depth camera in
   the label agent, depth-based visibility (`camera_visibility.py`), the frame
-  layout `encode_frames.py` expects, camera-only records in the table build,
+  layout the encoder reads, camera-only records in the table build,
   a 4-route check job and the 44-route GPU label job
   (`naut/closed-loop-labels-camera-check.yaml`, `naut/closed-loop-labels-camera.yaml`).
   Two Codex passes (2026-12-12) found:
@@ -841,7 +874,7 @@ sees but no class matches becomes an unknown obstacle.
   - the encoder's revision was a branch name (fixed: pinned to a commit).
 
 **Concept predictor, offline:** done (2026-12-11): the direct predictor
-(`encode_frames.py`, `concept_predictor.py`) and per-concept accuracy
+(`concept_predictor.py`, then a DINOv2 encoder) and per-concept accuracy
 (measurement 1), with `tests/test_predictor.py`. Two Codex adversarial
 passes (2026-12-11) found:
 - the PDM-Lite labels carried the route's own lane changes;
@@ -852,8 +885,12 @@ passes (2026-12-11) found:
 - encoder caches could be reused when stale.
 All six are fixed, except that a partial id mismatch is only listed,
 not stopped (section 3). Not built: rule 2's check,
-offline head accuracy with predicted concepts, test-time interventions, and
-the cluster jobs for the encoder and the trainer.
+offline head accuracy with predicted concepts, test-time interventions.
+Built (2026-12-14), not run: SimLingo as the encoder (section 7), the
+camera recount in SimLingo's rows (section 3), and the cluster jobs
+(`naut/closed-loop-simlingo-features.yaml`, then
+`naut/closed-loop-concept-predictor.yaml`; the target point check is
+`naut/closed-loop-simlingo.yaml` with RUNS=simlingo_log).
 
 **Concept predictor, closed loop:** the predictor and head drive the held-out routes, with
 interventions and edits on a subset.
@@ -873,7 +910,9 @@ interventions and edits on a subset.
    hours.
 3. Paired data: our own GPU label run (proposed) or Bench2Drive's dataset.
 4. Predictor form: direct per-concept heads on a frozen encoder first
-   (proposed), the modular form as the comparison. Which encoder.
+   (proposed), the modular form as the comparison. The encoder: SimLingo
+   (decided 2026-12-14); which of its features is the predictor's
+   measurement.
 5. Rule 1's visibility thresholds (pixels for cameras, points for lidar), and
    rule 2's held-out accuracy threshold for keeping a PDM-sourced concept.
 6. The taxonomy experiment's non-inferiority margins in section 6.

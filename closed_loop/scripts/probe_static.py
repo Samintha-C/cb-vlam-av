@@ -1,5 +1,5 @@
 """Probe of each town's traffic lights and stop signs, for the camera label run's visibility
-(STAGE4_DESIGN.md section 3; static_visibility.py reads its output).
+(STAGE4_DESIGN.md section 3; frame_visibility.py reads its output).
 
 Lights and stop signs don't move, so their boxes are read once per town
 instead of on every tick of the label run. For every map that the given runs'
@@ -21,7 +21,7 @@ Scene logs name, it loads the map and writes <out_dir>/static_<town>.json:
 
 Prints, per town, how many lights have head boxes and which nearby object
 names mention "stop": the run's log is the check that the probe found what
-static_visibility.py needs.
+frame_visibility.py needs.
 
     python closed_loop/scripts/probe_static.py <out_dir> <run_dir> [<run_dir> ...]
 

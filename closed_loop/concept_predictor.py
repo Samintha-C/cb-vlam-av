@@ -1,10 +1,12 @@
-"""The direct concept predictor: a small head per concept on a frozen image encoder's features, scored on held-out routes.
+"""The direct concept predictor: a small head per concept on SimLingo's features, scored on held-out routes.
 
 STAGE4_DESIGN.md, section 7 (the direct form). Per tick the heads read:
-- the cached encoder tokens (encode_frames.py) of the tick's clip, the frames
-  the table names in clip_ticks: the tick's own and one 0.5 s earlier
-  (predictor_data.CLIP, CLIP_STEP_S), since closing rate and time to conflict
-  need motion. These are the frames the visible labels were computed from;
+- one feature set of SimLingo's (encode_simlingo.py; named as feature_set says)
+  on each frame of the tick's clip, the frames the table names in
+  clip_ticks: the tick's own and one 0.5 s earlier (predictor_data.CLIP,
+  CLIP_STEP_S), since closing rate and time to conflict need motion. These
+  are the frames the visible labels were computed from. The set "none"
+  reads no frame: the no-image baseline, odometry alone;
 - the odometry block (predictor_data.odometry): ego speed, acceleration and
   3 s of speed and heading history.
 No navigation: the route could tell the predictor which scenario script it is
@@ -43,9 +45,12 @@ speed_limit_class and junction_phase are computed on the deployed side
 predicted concepts break schema.validate (a gap with no binding constraint,
 say): a direct predictor can say impossible things, a modular one can't.
 
-Output (out_dir/<labels>/<split>/): <head>.npz with the slot probabilities of
-every scored tick (N, 53), its route and tick, and what each fold picked;
-<head>_metrics.json.
+Every feature set is scored on the same rows: ticks with labels and every
+clip frame encoded, whatever the set reads.
+
+Output (out_dir/<labels>/<features>/<split>/): <head>.npz with the slot
+probabilities of every scored tick (N, 53), its route and tick, and what each
+fold picked; <head>_metrics.json.
 """
 
 import argparse
@@ -91,24 +96,40 @@ OFFSETS = [schema._OFFSETS[c["name"]] for c in schema.CONCEPTS]
 
 
 # ---- inputs --------------------------------------------------------------------------
-def load_features(features_dir, cameras="all", tokens="cls"):
-    """{route: (ticks (M,), features (M, D) float16)} from encode_frames' caches:
-    the chosen cameras (comma-separated names, or "all") and tokens ("cls", or
-    "all" for the class token and the region tokens), flattened. Every cache
-    must come from the same encoder settings."""
+def feature_set(cache, name):
+    """(M, D) float32: one named feature set from an encode_simlingo cache.
+    "none": no features (D = 0); "image": the whole-image average of the image
+    tokens; "image_regions": that and the GRID region averages; "<kind>@<layer>"
+    with kind prompt_end, route_queries or speed_queries: the language model's
+    hidden state at that layer (encode_simlingo.LAYERS). Joined with "+"."""
+    parts = []
+    for n in name.split("+"):
+        if n == "none":
+            parts.append(np.zeros((len(cache["tick"]), 0), np.float32))
+        elif n == "image":
+            parts.append(cache["image"][:, 0])
+        elif n == "image_regions":
+            parts.append(cache["image"].reshape(len(cache["image"]), -1))
+        else:
+            kind, layer = n.split("@")
+            parts.append(cache[kind][:, list(cache["layers"]).index(int(layer))])
+    return np.concatenate(parts, 1).astype(np.float32)
+
+
+def load_features(features_dir, name):
+    """{route: (ticks (M,), features (M, D) float32)}: one feature set
+    (feature_set) from every route's cache. Every cache must come from the
+    same SimLingo settings."""
     out, settings = {}, None
     for p in sorted(glob.glob(os.path.join(features_dir, "*.npz"))):
         z = np.load(p)
         key = json.loads(str(z["key"]))
-        key.pop("frames")
+        for k in ("frames", "scene_log"):
+            key.pop(k)
         if settings is not None and key != settings:
             raise ValueError("{} was encoded with {}, other caches with {}".format(p, key, settings))
         settings = key
-        cams = [str(c) for c in z["cameras"]]
-        ci = list(range(len(cams))) if cameras == "all" else [cams.index(c) for c in cameras.split(",")]
-        ti = [k for k, n in enumerate(z["token_names"]) if tokens == "all" or str(n) == "cls"]
-        f = z["tokens"][:, ci][:, :, ti]
-        out[int(os.path.basename(p)[:-4])] = (z["tick"], f.reshape(len(f), -1))
+        out[int(os.path.basename(p)[:-4])] = (z["tick"], feature_set(z, name))
     return out
 
 
@@ -313,7 +334,7 @@ def invalid_share(pred_slots):
 
 
 # ---- driver --------------------------------------------------------------------------
-def run(table, feats, labels, split, head, out_dir, args, device, log=print):
+def run(table, feats, labels, features, split, head, out_dir, args, device, log=print):
     rows = scored_rows(table, feats, table[labels])
     if not len(rows):
         raise ValueError("no rows with {} labels and frames".format(labels))
@@ -331,9 +352,9 @@ def run(table, feats, labels, split, head, out_dir, args, device, log=print):
         P[te] = slot_probs(logits(model, X[te], device))
         picked[k] = {n: {"hidden": h, "wd": wd, "val_loss": v}
                      for n, (h, wd), v in zip(schema.NAMES, cfgs, losses)}
-        log("{} {} {} fold {}: {} train, {} val, {} test rows, {:.0f} s".format(
-            labels, split, head, k, int(tr.sum()), int(va.sum()), int(te.sum()), time.time() - t0))
-    d = os.path.join(out_dir, labels, split)
+        log("{} {} {} {} fold {}: {} train, {} val, {} test rows, {:.0f} s".format(
+            labels, features, split, head, k, int(tr.sum()), int(va.sum()), int(te.sum()), time.time() - t0))
+    d = os.path.join(out_dir, labels, features, split)
     os.makedirs(d, exist_ok=True)
     np.savez_compressed(os.path.join(d, head + ".npz"), probs=P, route=table["route"][rows],
                         tick=table["tick"][rows], picked=json.dumps({str(k): v for k, v in picked.items()}))
@@ -347,17 +368,21 @@ def run(table, feats, labels, split, head, out_dir, args, device, log=print):
 
 
 def report(metrics, labels):
-    """One line per concept: accuracy, balanced accuracy, majority share, against
-    the training labels and against the full Scene's."""
+    """One line per concept: the ticks it is scored on (known), accuracy, balanced
+    accuracy, majority share, against the training labels and against the full
+    Scene's."""
     m, full = metrics["against"][labels], metrics["against"]["full"]
     lines = ["{} ticks; {:.1%} of them with impossible concept combinations".format(
         metrics["rows"], metrics["invalid_share"]),
-        "{:<26} {:>6} {:>8} {:>8} {:>9}  {:>8} {:>8}".format(
-            "concept", "", "acc", "bal acc", "majority", "acc full", "bal full")]
+        "{:<26} {:>6} {:>6} {:>8} {:>8} {:>9}  {:>8} {:>8}".format(
+            "concept", "", "n", "acc", "bal acc", "majority", "acc full", "bal full")]
     for c in schema.NAMES:
         a, b = m[c], full[c]
-        lines.append("{:<26} {:>6} {:>8.3f} {:>8.3f} {:>9.3f}  {:>8.3f} {:>8.3f}".format(
-            c, "comp" if a["computed"] else "", a["accuracy"], a["balanced_accuracy"],
+        if not a["n"] or not b["n"]:
+            lines.append("{:<26} {:>6} {:>6}  no ticks to score".format(c, "", a["n"]))
+            continue
+        lines.append("{:<26} {:>6} {:>6} {:>8.3f} {:>8.3f} {:>9.3f}  {:>8.3f} {:>8.3f}".format(
+            c, "comp" if a["computed"] else "", a["n"], a["accuracy"], a["balanced_accuracy"],
             a["majority"], b["accuracy"], b["balanced_accuracy"]))
     return "\n".join(lines)
 
@@ -365,13 +390,13 @@ def report(metrics, labels):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("table_dir", help="predictor_data.py output")
-    p.add_argument("features_dir", help="encode_frames.py output")
+    p.add_argument("features_dir", help="encode_simlingo.py output")
     p.add_argument("out_dir")
     p.add_argument("--labels", default="visible_camera", choices=LABEL_SETS)
+    p.add_argument("--features", default="none,image",
+                   help="comma-separated feature sets (feature_set), one run each")
     p.add_argument("--splits", default=",".join(SPLITS))
     p.add_argument("--heads", default=",".join(HEAD_CONFIGS))
-    p.add_argument("--cameras", default="all")
-    p.add_argument("--tokens", default="cls", choices=("cls", "all"))
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--threads", type=int, default=0, help="torch threads (0: torch's default)")
     args = p.parse_args(argv)
@@ -380,15 +405,17 @@ def main(argv=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     z = np.load(os.path.join(args.table_dir, "table.npz"))
     table = {k: z[k] for k in z.files}
-    feats = load_features(args.features_dir, args.cameras, args.tokens)
     os.makedirs(args.out_dir, exist_ok=True)
     with open(os.path.join(args.out_dir, "config_{}.json".format(args.labels)), "w") as f:
         json.dump({"args": vars(args), "head_configs": HEAD_CONFIGS, "lr": LR, "batch": BATCH,
                    "epochs": EPOCHS, "patience": PATIENCE, "dropout": DROPOUT}, f, indent=1)
-    for split in args.splits.split(","):
-        for head in args.heads.split(","):
-            metrics = run(table, feats, args.labels, split, head, args.out_dir, args, device)
-            print("\n{} {} {}\n{}".format(args.labels, split, head, report(metrics, args.labels)), flush=True)
+    for features in args.features.split(","):
+        feats = load_features(args.features_dir, features)
+        for split in args.splits.split(","):
+            for head in args.heads.split(","):
+                metrics = run(table, feats, args.labels, features, split, head, args.out_dir, args, device)
+                print("\n{} {} {} {}\n{}".format(args.labels, features, split, head,
+                                                  report(metrics, args.labels)), flush=True)
 
 
 if __name__ == "__main__":
