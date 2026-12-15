@@ -30,6 +30,20 @@ The heads share no parameters, so training them together is training each
 alone. Each head keeps the weight decay and epoch with its lowest loss on the
 validation fold.
 
+The shared head ("shared") is the usual concept-bottleneck layer instead:
+VLG-CBM's concept layer with one hidden layer (its ConceptLayer: Linear to
+the slots, ReLU, Linear slots to slots), one layer for every concept. Trained as VLG-CBM
+trains it: one loss summed over the concepts, Adam, and the one weight decay
+and epoch with the lowest summed validation loss. (LF-CBM's concept layer is
+a single linear layer, which as a joint layer is the linear heads above.)
+It keeps this file's input standardisation, losses, learning rate, batch and
+epochs; VLG-CBM's positive-example weighting isn't used, as the other heads
+don't use it. Against the linear heads it differs in two ways at once, a
+hidden ReLU layer and sharing across concepts, so the comparison is of two
+architectures (per-concept linear probes against the usual concept layer),
+not of sharing alone; that would need per-concept hidden layers of matching
+size (Codex review, 2026-12-15).
+
 Splits, as the taxonomy experiment's (taxonomy_train.fold_sets): route, family
 and town folds; fold k is test, fold k + 1 validation, the rest training.
 Every tick is predicted once, by heads that never saw its route.
@@ -75,11 +89,19 @@ COMPUTED = ("speed_limit_class", "junction_phase")      # read from the SD map a
 # (concept x route fold) at its top; this one centres the picks (51 of 75 at 1e-1) and lifted
 # route-fold accuracy. The MLP's picks on this grid spread over all four values.
 HEAD_CONFIGS = {"linear": [(None, wd) for wd in (1e-3, 1e-2, 1e-1, 1.0)],
-                "mlp": [(256, wd) for wd in (1e-4, 1e-3, 1e-2, 1e-1)]}
+                "mlp": [(256, wd) for wd in (1e-4, 1e-3, 1e-2, 1e-1)],
+                # the shared layer (SharedConceptLayer): VLG-CBM's weight decay (1e-5) up to the linear heads' strongest
+                "shared": [(schema.N_SLOTS, wd) for wd in (1e-5, 1e-4, 1e-3, 1e-2, 1e-1)]}
 DROPOUT = 0.1
-LR = 1e-3
+# The budget: this table is small (~3,500 ticks, a few optimizer steps per epoch at this batch), so
+# early stopping, not the epoch cap, must end training. At 1e-3 and 60 epochs (the taxonomy experiment's
+# 18,730 ticks) heads on few inputs stopped far short: on the test's synthetic table, linear heads on
+# label-plus-noise features reached 0.77 mean accuracy, odometry-sized inputs being the slow case, and the
+# shared layer fell short on 16k inputs too. 1e-2 with a cap of 400 reached 0.97 (linear) and 0.93 (shared)
+# there, and the same accuracy as before on job-sized 16k inputs (2026-12-15).
+LR = 1e-2
 BATCH = 512
-EPOCHS = 60
+EPOCHS = 400
 PATIENCE = 8
 BAND_EDGES_M = (10.0, 20.0, 40.0)
 BANDS = ("0-10", "10-20", "20-40", "40+", "none")
@@ -178,6 +200,24 @@ class ConceptHeads(nn.Module):
         return [m(h) for m in self.heads]
 
 
+class SharedConceptLayer(nn.Module):
+    """One layer for every concept, on the standardised input: VLG-CBM's
+    ConceptLayer with one hidden layer (Linear to the 53 slots, ReLU, Linear
+    53 to 53). forward returns each concept's logits, in slot layout, as
+    ConceptHeads does."""
+
+    def __init__(self, n_in, mu, sd):
+        super(SharedConceptLayer, self).__init__()
+        self.register_buffer("mu", torch.as_tensor(mu, dtype=torch.float32))
+        self.register_buffer("sd", torch.as_tensor(sd, dtype=torch.float32))
+        self.layer = nn.Sequential(nn.Linear(n_in, schema.N_SLOTS), nn.ReLU(),
+                                   nn.Linear(schema.N_SLOTS, schema.N_SLOTS))
+
+    def forward(self, x):
+        z = self.layer((x - self.mu) / self.sd)
+        return [z[:, o:o + w] for o, w in zip(OFFSETS, WIDTHS)]
+
+
 def concept_loss(c, z, y):
     """One concept's mean loss: z its logits, y its true slots, both (B, width).
     Rows where the concept is unknown (NaN slots) don't count."""
@@ -225,7 +265,8 @@ def slot_probs(zs):
 def fit(tr, va, mu, sd, configs, seed, device):
     """Train every concept's head under each config; per concept keep the
     config and epoch with the lowest validation loss. tr, va: (x, y) CPU
-    tensors. Returns (model, [(hidden, wd) per concept], [val loss per concept])."""
+    tensors. Returns (model, [(hidden, wd, epoch) per concept], [val loss per concept]);
+    epoch (from 1) is the kept one: near 1 or at EPOCHS says the budget is off."""
     (x, y), (xv, yv) = tr, va
     for c, o in zip(schema.CONCEPTS, OFFSETS):     # an all-unknown fold would select on a loss of 0
         if torch.isnan(y[:, o]).all() or torch.isnan(yv[:, o]).all():
@@ -237,9 +278,9 @@ def fit(tr, va, mu, sd, configs, seed, device):
         model = ConceptHeads(x.shape[1], mu, sd, hidden).to(device)
         opt = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=wd)
         g = torch.Generator().manual_seed(seed)
-        top = [(float("inf"), None)] * n            # this config's best per concept
+        top = [(float("inf"), None, None)] * n      # this config's best per concept: (val loss, state, epoch)
         bad = 0
-        for _ in range(EPOCHS):
+        for epoch in range(1, EPOCHS + 1):
             model.train()
             for idx in torch.randperm(len(x), generator=g).split(BATCH):
                 xb, yb = x[idx].to(device), y[idx].to(device)
@@ -253,18 +294,62 @@ def fit(tr, va, mu, sd, configs, seed, device):
             for k, (c, o, w) in enumerate(zip(schema.CONCEPTS, OFFSETS, WIDTHS)):
                 v = float(concept_loss(c, zs[k], yv[:, o:o + w]))
                 if v < top[k][0] - 1e-4:
-                    top[k] = (v, {name: t.detach().cpu().clone() for name, t in model.heads[k].state_dict().items()})
+                    top[k] = (v, {name: t.detach().cpu().clone() for name, t in model.heads[k].state_dict().items()},
+                              epoch)
                     improved = True
             bad = 0 if improved else bad + 1
             if bad >= PATIENCE:
                 break
         for k in range(n):
             if top[k][0] < best[k][0]:
-                best[k] = (top[k][0], top[k][1], (hidden, wd))
+                best[k] = (top[k][0], top[k][1], (hidden, wd, top[k][2]))
     model = ConceptHeads(x.shape[1], mu, sd, configs[0][0])
     for k in range(n):
         model.heads[k].load_state_dict(best[k][1])
     return model.to(device), [b[2] for b in best], [b[0] for b in best]
+
+
+def fit_shared(tr, va, mu, sd, configs, seed, device):
+    """Train the shared layer (SharedConceptLayer) under each config; keep the
+    one config and epoch with the lowest validation loss summed over the
+    concepts, as VLG-CBM keeps its concept layer's best validation epoch.
+    Returns what fit returns: every concept gets the same config, and its own
+    validation loss at the kept epoch."""
+    (x, y), (xv, yv) = tr, va
+    for c, o in zip(schema.CONCEPTS, OFFSETS):     # an all-unknown fold would select on a loss of 0
+        if torch.isnan(y[:, o]).all() or torch.isnan(yv[:, o]).all():
+            raise ValueError("{} has no known labels in the training or validation fold".format(c["name"]))
+    best = (float("inf"), None, None, None)         # (summed val loss, state, config, val loss per concept)
+    for hidden, wd in configs:
+        torch.manual_seed(seed)
+        model = SharedConceptLayer(x.shape[1], mu, sd).to(device)
+        opt = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=wd)
+        g = torch.Generator().manual_seed(seed)
+        top, bad = float("inf"), 0                  # this config's best summed val loss
+        for epoch in range(1, EPOCHS + 1):
+            model.train()
+            for idx in torch.randperm(len(x), generator=g).split(BATCH):
+                xb, yb = x[idx].to(device), y[idx].to(device)
+                loss = sum(concept_loss(c, z, yb[:, o:o + w]) for c, z, o, w
+                           in zip(schema.CONCEPTS, model(xb), OFFSETS, WIDTHS))
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+            zs = logits(model, xv, device)
+            v = [float(concept_loss(c, z, yv[:, o:o + w]))
+                 for c, z, o, w in zip(schema.CONCEPTS, zs, OFFSETS, WIDTHS)]
+            if sum(v) < top - 1e-4:
+                top, bad = sum(v), 0
+                if top < best[0]:
+                    best = (top, {name: t.detach().cpu().clone() for name, t in model.state_dict().items()},
+                            (hidden, wd, epoch), v)
+            else:
+                bad += 1
+                if bad >= PATIENCE:
+                    break
+    model = SharedConceptLayer(x.shape[1], mu, sd)
+    model.load_state_dict(best[1])
+    return model.to(device), [best[2]] * len(WIDTHS), best[3]
 
 
 # ---- metrics -------------------------------------------------------------------------
@@ -348,12 +433,15 @@ def run(table, feats, labels, features, split, head, out_dir, args, device, log=
         t0 = time.time()
         tr, va, te = fold_sets(folds, k, ids)
         mu, sd = standardise(X[tr].numpy())
-        model, cfgs, losses = fit((X[tr], Y[tr]), (X[va], Y[va]), mu, sd, HEAD_CONFIGS[head], args.seed, device)
+        fit_heads = fit_shared if head == "shared" else fit
+        model, cfgs, losses = fit_heads((X[tr], Y[tr]), (X[va], Y[va]), mu, sd, HEAD_CONFIGS[head], args.seed, device)
         P[te] = slot_probs(logits(model, X[te], device))
-        picked[k] = {n: {"hidden": h, "wd": wd, "val_loss": v}
-                     for n, (h, wd), v in zip(schema.NAMES, cfgs, losses)}
-        log("{} {} {} {} fold {}: {} train, {} val, {} test rows, {:.0f} s".format(
-            labels, features, split, head, k, int(tr.sum()), int(va.sum()), int(te.sum()), time.time() - t0))
+        picked[k] = {n: {"hidden": h, "wd": wd, "epoch": ep, "val_loss": v}
+                     for n, (h, wd, ep), v in zip(schema.NAMES, cfgs, losses)}
+        epochs = [ep for _, _, ep in cfgs]
+        log("{} {} {} {} fold {}: {} train, {} val, {} test rows, kept epochs {}-{}, {:.0f} s".format(
+            labels, features, split, head, k, int(tr.sum()), int(va.sum()), int(te.sum()),
+            min(epochs), max(epochs), time.time() - t0))
     d = os.path.join(out_dir, labels, features, split)
     os.makedirs(d, exist_ok=True)
     np.savez_compressed(os.path.join(d, head + ".npz"), probs=P, route=table["route"][rows],

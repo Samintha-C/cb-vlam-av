@@ -13,15 +13,24 @@
 #    over the whole image and per region, and the language model's hidden
 #    states at the prompt's end and on the route and speed queries, at
 #    several layers; route, family and town folds -> $OUT/visible_camera/<features>/<split>/.
-#    Linear heads first: they compare the feature sets on equal terms, and an
-#    MLP on the region features (16k inputs) would take hours on CPU.
+#    Two head types on every feature set: a linear head per concept, which
+#    compares the feature sets on equal terms, and VLG-CBM's shared concept
+#    layer (one hidden layer of 53 units for all concepts), the usual
+#    concept-bottleneck form. The two differ in depth and in sharing at once,
+#    so they compare architectures, not sharing alone. The per-concept MLP
+#    isn't run: on the region features (16k inputs) it would take hours on
+#    CPU. Each fold's log line gives the range of kept epochs: near 1 or at
+#    400 would say the training budget is off on these features.
 #
 # Sizing (requests == limits): the recount runs two depth counts per frame
-# (about 0.1 s each, 3,547 frames: ~15 min, one core, a frame at a time);
+# (about 0.1 s each, 5,593 frames: ~20 min, one core, a frame at a time);
 # the table build took ~1 min in the taxonomy job. The heads: ~3,500 rows and
-# up to 16k inputs, 11 feature sets x 3 splits, each a few minutes with torch on
-# 4 threads. 4 CPU. RAM: one feature set of every route at once (the region
-# set is ~0.2 GB) plus torch, 4 GiB. Expect 1-2 h; deadline 4 h.
+# up to 16k inputs, 11 feature sets x 17 folds (5 route, 6 family, 6 town) x 2
+# head types. On job-sized synthetic data with 16k inputs, one fold took ~35 s
+# per head type with torch on 4 threads (all weight decays, 2026-12-15); the
+# other sets have 2k inputs or fewer. 4 CPU. RAM: one feature set of every
+# route at once (the region set is ~0.2 GB) plus its design matrix (~0.25 GB)
+# and torch, 4 GiB. Expect 1.5-3 h; deadline 8 h.
 #
 # Push closed_loop/ before applying: the pod clones the repo's HEAD.
 apiVersion: batch/v1
@@ -34,7 +43,7 @@ metadata:
     task: closed-loop-concept-predictor
 spec:
   ttlSecondsAfterFinished: 86400
-  activeDeadlineSeconds: 14400
+  activeDeadlineSeconds: 28800
   backoffLimit: 0
   template:
     metadata:
@@ -72,7 +81,7 @@ spec:
               echo "=== 2/3 table ==="
               python -m closed_loop.predictor_data "$LABELS" "$OUT/table"
               echo "=== 3/3 heads ==="
-              python -m closed_loop.concept_predictor "$OUT/table" "$FEATURES" "$OUT" --heads linear --threads 4 \
+              python -m closed_loop.concept_predictor "$OUT/table" "$FEATURES" "$OUT" --heads linear,shared --threads 4 \
                 --features "$FEATURE_SETS"
               echo "=== $(date -u +%FT%TZ) done ==="
           env:

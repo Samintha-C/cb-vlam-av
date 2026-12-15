@@ -93,7 +93,7 @@ CARLA state -> perceive.py -> Scene -> extract.py -> raw measurements
 | `target_points.py` | SimLingo's two route target points on every tick of a label run, rebuilt from the Scene log; `python -m closed_loop.target_points <simlingo_log.jsonl>...` checks them against a logging run's, from SimLingo's own position |
 | `encode_simlingo.py` | SimLingo over the camera label run's frames as its agent sees them: image tokens (whole image and 2 x 4 regions) and language-model hidden states, cached per route (GPU; `naut/closed-loop-simlingo-features.yaml`) |
 | `simlingo_log_agent.py` | SimLingo unchanged, plus a per-tick log of its target points and the car's true pose (agent `simlingo_log`) |
-| `concept_predictor.py` | the direct concept predictor: a head per concept on a named SimLingo feature set (or none, the odometry baseline), route/family/town folds, out-of-fold slot probabilities, per-concept accuracy by distance band (`python -m closed_loop.concept_predictor <table> <features> <out> --features none,image`) |
+| `concept_predictor.py` | the direct concept predictor: a head per concept, or VLG-CBM's shared concept layer, on a named SimLingo feature set (or none, the odometry baseline), route/family/town folds, out-of-fold slot probabilities, per-concept accuracy by distance band (`python -m closed_loop.concept_predictor <table> <features> <out> --features none,image`) |
 | `concept_rule_agent.py` | the Leaderboard agent; per-tick CSV log |
 | `run_b2d.py` | Bench2Drive's evaluator, connecting to an already-running server instead of launching one; with `CL_CAMERAS=1`, rendering on and a depth camera allowed |
 | `configs/*.json` | one per run: the agent (`concept`, `pdm_lite`, `pdm_label`, `simlingo` or `simlingo_log`) and any intervention |

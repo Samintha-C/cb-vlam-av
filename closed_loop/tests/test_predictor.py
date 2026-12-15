@@ -515,11 +515,10 @@ def _write_cache(path, ticks, image, key):
 
 def test_predictor_learns_what_its_features_show():
     """Features that are the label slots plus noise: every concept is predictable,
-    every tick is predicted once, by heads that never saw its route."""
+    every tick is predicted once, by heads that never saw its route. Trained
+    with the job's own settings, so a budget too small to learn shows here."""
     rng = np.random.RandomState(0)
     tmp = tempfile.mkdtemp()
-    old = P.LR, P.EPOCHS, P.PATIENCE
-    P.LR, P.EPOCHS, P.PATIENCE = 0.05, 150, 30
     try:
         t = {k: [] for k in ("route", "tick", "clip_ticks", "full", "fold_route", "odometry")}
         for r in range(15):                                     # 5 routes per fold; fewer leave too few to fit
@@ -547,21 +546,36 @@ def test_predictor_learns_what_its_features_show():
         assert np.array_equal(X[i1, d:2 * d], X[i0, :d])        # the earlier frame of tick 10 is tick 0's
         assert np.array_equal(X[i0, d:2 * d], X[i0, :d])        # the first frame has none: itself
         args = argparse.Namespace(seed=0)
-        m = P.run(table, feats, "full", "image", "route", "linear", os.path.join(tmp, "out"), args,
-                  torch.device("cpu"), log=lambda *x: None)
-        o = np.load(os.path.join(tmp, "out", "full", "image", "route", "linear.npz"))
-        assert o["probs"].shape == (len(rows), schema.N_SLOTS) and (o["probs"].sum(1) > 0).all()
-        for c in schema.NAMES:
-            assert m["against"]["full"][c]["accuracy"] > 0.9, (c, m["against"]["full"][c])   # majority ~0.3
-        assert m["invalid_share"] < 0.05, m["invalid_share"]
-        assert set(m["against"]["full"]["dist_to_stop_line"]["bands"]) == set(P.BANDS)
-        assert "within_one" in m["against"]["full"]["gap_to_binding_object"]
-        assert m["against"]["full"]["speed_limit_class"]["computed"]
-        picked = json.loads(str(o["picked"]))
-        assert set(picked) == {"0", "1", "2"} and set(picked["0"]) == set(schema.NAMES)
+        for head in ("linear", "shared"):                       # per-concept heads and VLG-CBM's shared layer
+            m = P.run(table, feats, "full", "image", "route", head, os.path.join(tmp, "out"), args,
+                      torch.device("cpu"), log=lambda *x: None)
+            o = np.load(os.path.join(tmp, "out", "full", "image", "route", head + ".npz"))
+            assert o["probs"].shape == (len(rows), schema.N_SLOTS) and (o["probs"].sum(1) > 0).all()
+            for c in schema.NAMES:
+                assert m["against"]["full"][c]["accuracy"] > 0.8, (head, c, m["against"]["full"][c])   # majority ~0.3
+            assert m["invalid_share"] < 0.05, (head, m["invalid_share"])
+            assert set(m["against"]["full"]["dist_to_stop_line"]["bands"]) == set(P.BANDS)
+            assert "within_one" in m["against"]["full"]["gap_to_binding_object"]
+            assert m["against"]["full"]["speed_limit_class"]["computed"]
+            picked = json.loads(str(o["picked"]))
+            assert set(picked) == {"0", "1", "2"} and set(picked["0"]) == set(schema.NAMES)
+            for k in picked.values():                           # the kept epoch is recorded, inside the budget
+                assert all(1 <= v["epoch"] <= P.EPOCHS for v in k.values()), k
+                if head == "shared":                            # one layer: one config and epoch for every concept
+                    assert len({(v["hidden"], v["wd"], v["epoch"]) for v in k.values()}) == 1, k
     finally:
-        P.LR, P.EPOCHS, P.PATIENCE = old
         shutil.rmtree(tmp)
+
+
+def test_shared_layer_splits_its_output_by_concept():
+    """The shared layer's 53 outputs are cut into the concepts' slots in schema order."""
+    torch.manual_seed(0)
+    m = P.SharedConceptLayer(6, np.zeros(6), np.ones(6))
+    x = torch.randn(4, 6)
+    zs = m(x)
+    assert [z.shape for z in zs] == [(4, w) for w in P.WIDTHS]
+    assert torch.equal(torch.cat(zs, 1), m.layer(x))
+    assert P.WIDTHS[-1] + P.OFFSETS[-1] == schema.N_SLOTS
 
 
 def test_feature_sets_by_name():

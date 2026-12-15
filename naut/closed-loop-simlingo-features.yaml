@@ -33,7 +33,10 @@
 # container, loading the checkpoint on the CPU; 10 GiB. CPU: SimLingo's
 # preprocessing and Python overhead, about one core; 3. Time: up to 100 greedy
 # commentary tokens per frame, each a full language-model pass (SimLingo keeps
-# no cache): about 1.5-2 s per frame, 3,547 frames, 1.5-2 h; deadline 5 h.
+# no cache): about 1.5-2 s per frame, 5,593 frames, 2.5-3 h; deadline 5 h.
+# Measured (2026-12-15): 1.0-1.6 s per frame on an RTX A5000 or A10, about 2.3 h for
+# all 44 routes; it took three runs, because a stalled volume and then a failed
+# node stopped the first two, and each rerun skipped the routes already saved.
 #
 # Push closed_loop/ before applying: the pod clones the repo's HEAD.
 apiVersion: batch/v1

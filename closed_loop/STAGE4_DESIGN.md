@@ -700,7 +700,19 @@ its license is not checked **(open)**).
   the tick's frame and of the frame 0.5 s earlier, and the odometry block
   (ego speed, acceleration, 3 s of speed and heading history). Every feature
   set is scored on the same ticks. Losses follow the slot type as above. Each head keeps the weight
-  decay and epoch with its lowest loss on the validation fold.
+  decay and epoch with its lowest loss on the validation fold. As a second
+  head type, VLG-CBM's shared concept layer (Linear to the 53 slots, ReLU,
+  Linear 53 to 53) learns every concept at once, with one weight decay and
+  epoch chosen by the summed validation loss: the usual concept-bottleneck
+  form. It differs from the linear heads in depth and in sharing at once, so
+  the two compare architectures; isolating sharing would need per-concept
+  hidden layers of matching size **(open)**. Training budget: learning rate 1e-2 and up to 400
+  epochs, so early stopping ends training; at the taxonomy experiment's 1e-3
+  and 60 epochs, heads on this smaller table stopped far short of what their
+  inputs allow (on synthetic data, most on odometry-sized inputs, which would
+  have handicapped the odometry-only baseline). That budget was set on
+  synthetic data; the kept epoch of every head is recorded (`picked`) to
+  check it on the real features.
 - It scores every tick out of fold (route, family and town folds, as the
   taxonomy experiment), per concept: accuracy, balanced accuracy, the
   majority share, within one bin for ordinals, split by the distance to the
